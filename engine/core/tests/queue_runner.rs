@@ -170,7 +170,7 @@ async fn concurrency_limit_is_respected() {
 async fn interrupted_run_resumes_after_restart() {
     let data = payload(3_000_000);
     let mut config = Config::new(data.clone());
-    config.piece_delay = Duration::from_millis(4);
+    config.piece_delay = Duration::from_millis(25);
     config.piece_size = 32 * 1024;
     let server = TestServer::start(config).await;
 
@@ -275,4 +275,42 @@ async fn crashed_downloading_rows_are_recovered_on_next_run() {
         "an orphaned row must be picked back up, not stranded"
     );
     assert_eq!(std::fs::read(dir.path().join("orphan.bin")).unwrap(), data);
+}
+
+#[tokio::test]
+async fn a_new_link_on_another_site_does_not_inherit_credentials() {
+    let queue = Queue::open_in_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let headers = vec![
+        ("Cookie".to_string(), "session=1".to_string()),
+        ("Referer".to_string(), "https://a.example/".to_string()),
+    ];
+    let id = queue
+        .enqueue(NewDownload {
+            paused: true,
+            headers: headers.clone(),
+            ..NewDownload::new("https://a.example/file.bin", dir.path())
+        })
+        .await
+        .unwrap();
+
+    let same = queue.update_url(id, "https://a.example/fresh.bin", None).await.unwrap();
+    assert_eq!(same.headers, headers);
+
+    queue.set_state(id, DownloadState::Paused).await.unwrap();
+    let moved = queue.update_url(id, "https://b.example/file.bin", None).await.unwrap();
+    assert_eq!(moved.headers, headers[1..].to_vec());
+}
+
+#[tokio::test]
+async fn a_finished_download_cannot_have_its_link_replaced() {
+    let queue = Queue::open_in_memory().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let id = queue
+        .enqueue(NewDownload::new("https://a.example/file.bin", dir.path()))
+        .await
+        .unwrap();
+    queue.set_state(id, DownloadState::Finished).await.unwrap();
+
+    assert!(queue.update_url(id, "https://a.example/other.bin", None).await.is_err());
 }

@@ -257,7 +257,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             output,
             connections,
             filename,
-        } => get(url, output, connections, filename).await,
+        } => get(&cli.db, url, output, connections, filename).await,
         Command::Add {
             url,
             output,
@@ -296,7 +296,7 @@ async fn music(db: &Path, cmd: MusicCommand) -> Result<(), Box<dyn std::error::E
         Ok(vault) => vault,
         Err(_) => std::sync::Arc::new(zoltraak_core::SessionVault::in_memory()),
     };
-    let manager = zoltraak_core::MusicManager::new(reqwest::Client::new(), queue.pool()).with_session_vault(vault);
+    let manager = zoltraak_core::MusicManager::new(saved_proxy_client(&queue).await?, queue.pool()).with_session_vault(vault);
     manager.recover().await?;
 
     match cmd {
@@ -702,7 +702,7 @@ async fn run_queue(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let queue = Queue::open(db).await?;
     let downloader = Downloader::new(
-        zoltraak_core::downloader::client_builder().build()?,
+        saved_proxy_client(&queue).await?,
         Options {
             connections,
             ..Options::default()
@@ -771,13 +771,20 @@ async fn remove(db: &Path, id: &str) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn get(
+    db: &Path,
     url: String,
     output: PathBuf,
     connections: Option<u8>,
     filename: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // A one-off download needs no database, but honours the proxy in one.
+    let client = if db.exists() {
+        saved_proxy_client(&Queue::open(db).await?).await?
+    } else {
+        zoltraak_core::downloader::client_builder().build()?
+    };
     let downloader = Downloader::new(
-        zoltraak_core::downloader::client_builder().build()?,
+        client,
         Options {
             connections,
             ..Options::default()
@@ -840,7 +847,7 @@ async fn report(mut rx: tokio::sync::watch::Receiver<zoltraak_core::Progress>) {
         if rx.changed().await.is_err() {
             return;
         }
-        let p = *rx.borrow();
+        let p = rx.borrow().clone();
 
         let bar = match p.fraction() {
             Some(f) => {
@@ -964,6 +971,17 @@ fn api_token() -> Result<ApiToken, Box<dyn std::error::Error>> {
     Ok(zoltraak_api::store::load_or_create(&path)?)
 }
 
+/// A client honouring the saved proxy. An invalid proxy is an error here: a
+/// headless run has no window to warn in, so it must not quietly go direct.
+async fn saved_proxy_client(queue: &Queue) -> Result<reqwest::Client, Box<dyn std::error::Error>> {
+    let settings = queue.load_settings().await?;
+    let builder = zoltraak_core::downloader::apply_proxy(
+        zoltraak_core::downloader::client_builder(),
+        &settings.proxy,
+    )?;
+    Ok(builder.build()?)
+}
+
 async fn serve(
     db: &Path,
     addr: SocketAddr,
@@ -981,12 +999,11 @@ async fn serve(
     // for the file. It is never written to the structured log.
     eprintln!("API token: {}", token.expose());
 
+    let queue = Queue::open(db).await?;
+    let client = saved_proxy_client(&queue).await?;
     let supervisor = Supervisor::start(
-        Queue::open(db).await?,
-        Downloader::new(
-            zoltraak_core::downloader::client_builder().build()?,
-            Options::default(),
-        ),
+        queue,
+        Downloader::new(client.clone(), Options::default()),
         RunnerConfig {
             max_concurrent: concurrency.max(1),
             ..RunnerConfig::default()
@@ -1028,7 +1045,7 @@ async fn serve(
     }));
 
     let video_deliveries = discord.clone();
-    let video = zoltraak_core::VideoManager::new(reqwest::Client::new(), supervisor.queue().pool())
+    let video = zoltraak_core::VideoManager::new(client.clone(), supervisor.queue().pool())
         .with_rate_limiter(supervisor.rate_limiter())
         .with_session_vault(std::sync::Arc::clone(&vault))
         .with_completion_hook(std::sync::Arc::new(move |id, path| {
@@ -1040,7 +1057,7 @@ async fn serve(
     video.recover().await?;
 
     let music_deliveries = discord.clone();
-    let music = zoltraak_core::MusicManager::new(reqwest::Client::new(), supervisor.queue().pool())
+    let music = zoltraak_core::MusicManager::new(client, supervisor.queue().pool())
         .with_rate_limiter(supervisor.rate_limiter())
         .with_session_vault(vault)
         .with_completion_hook(std::sync::Arc::new(move |id, path| {

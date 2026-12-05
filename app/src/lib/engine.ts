@@ -16,12 +16,26 @@ const DRAG_PREVIEW =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAEEklEQVR42u1XX4hUVRj/nXPPnblzZ9pZqxVrRRuMICkMd5TpwTIlyl6iFHGRwoSoHtRYEV93oV6sBx96MwTRsJd6aE3qoShyQSqSlExMF9nVxj+otDt75+7MPff0nXPvrNO2yt5xFgk6w2EO555zvt/3ne/7zu8TiJqgHriuuwDguwD1MsAW0lwa7Wk1OvMSnTmolNxTrVZpDIu6ZA3hmUzuVVq0n3OeV0phLhpjDEqFlTDEm74/8akGoVGEWjjn7DMaOxqMXhv3djatlaRjHVJyg2XZZ4OgfpJpsyvFzhC6fLTAmGYuW0PGRBgGj1u2nR4gRM/FmotEJiUD0l4kvDKuZZHCjumumz1HRy2JTTRrs6tQoeZ7ZpxyXDDOkl6H3nCRAOT8RN5O25QMYWczKLxY0p6FC18fR23MAxM8OjoBEJE01Bj9ZCCR7sxh7Ud94LbAoeJW+DfGIOx00utgosWAMlfg3xwHF5YZtxo0ouWYNk7IjSPeTRO4x+1/AP9hAOweAqDcQ5mPN6VkHgFq4RHlrUjXuaY27t167PVYC+dsbgGY95we8zAIsHzHRggnZRJRz7sbzbxO0QnfBNBrmOqfPZlQqHtVrP5wO4p9vUZrRgAWPvMU3AfzOPfFMQIkIhCqjQD+IfyDbSju7MVfF8q4/NNp86+tUFhXgnN/HucHk4EQSYQ/S8J7+jZhbOQKvnrjPYz+cMKs6S49iZc+6cfybRuMJ367Yy9s1zEgoneiRQtMF14k4eOjV/Hl5n6MHvsFmY4OiHQaN86P4PLx01i8tojCC9oSHbO2xO0BxA4XVP1/Cx8i4flOckZpNEy5Lm4Oj6A8Awgdrs0hmwwACVj1/ltYsWtzk/ATkfB60MSOiKBMB0FkJdWRw8g3P98xMmaEpjdIfxIPLC2gtHsLJsrXcfS1AVwc+hXuvHlRuJmn+FbXcxn6Vv7xNwI6YPyk1Pc6upY9SlacvK0VNCWb1LRuOoC6NwkrZeOx9avJ23/HlbPDtMhGOMXa1Qy5WZFGgqqQOrqWLMbDTz+BPz7/3gCws85MDqk0KR2mzYUGUdRIaxUPjzy/EsveeQWVS9cM/9MHhFIaSnZntkkgiKTUPR/1ShW57i6c+ngQw0eHkMplzXU1kdI/hS6XyNu3k7dLE5Z09yFRd3d+Jxat6SGyOTHlkImypqbrpHG6M0vOOGTONFEV1wY0FlQlHWGZTKab1D5DW3JTRYPJcNxcAe62TCOhshYYh46N1yhMfCmtpWbKcbKbLIsfjhmtvmSLxmSKNtWI5FOkcVyaQUT5RW7xPO8Aa1SpBKKX6sN99DE7Ra1Zmx79+Lw4sVEdEr6thTeKU/3V0oUiWeGgLpdo6UM0d18bC1Qto0x/h6UUvb5f+a6h+N9WnrumxU5byAAAAABJRU5ErkJggg==";
 
 /** Mirrors `zoltraak_core::supervisor::DownloadSnapshot`. */
+export type SegmentProgress = {
+  start: number;
+  end: number;
+  downloaded: number;
+};
+
+export type ChecksumResult = {
+  algorithm: string;
+  actual: string;
+  expected: string | null;
+  matched: boolean | null;
+};
+
 export type DownloadSnapshot = DownloadView & {
   url: string;
   directory: string;
   priority: number;
   error: string | null;
   createdAt?: string;
+  segments?: SegmentProgress[];
 };
 
 /** Mirrors the Rust `ApiStatus` the pairing card is built from. */
@@ -64,6 +78,21 @@ export type CompletionAction =
   | { type: "run_command"; command: string }
   | { type: "exit_app" };
 
+export type HostRule = {
+  domain: string;
+  maxConnections: number | null;
+  speedLimitBps: number | null;
+};
+
+export type ProxySettings = {
+  enabled: boolean;
+  url: string;
+  bypassHosts: string[];
+};
+
+/** Mirrors `zoltraak_core::UpdateMode`. */
+export type UpdateMode = "off" | "notify" | "automatic";
+
 /** Mirrors `zoltraak_core::EngineSettings`. */
 export type EngineSettings = {
   bandwidthLimitBytesPerSec: number | null;
@@ -75,6 +104,11 @@ export type EngineSettings = {
   closeToTray?: boolean;
   minimizeToTray?: boolean;
   deleteFilesOnRemove?: boolean;
+  watchClipboard?: boolean;
+  autoExtractZip?: boolean;
+  updateMode?: UpdateMode;
+  hostRules?: HostRule[];
+  proxy?: ProxySettings;
   schedule: TimeWindow;
   onComplete: CompletionAction;
 };
@@ -90,6 +124,15 @@ export const DEFAULT_ENGINE_SETTINGS: EngineSettings = {
   closeToTray: true,
   minimizeToTray: false,
   deleteFilesOnRemove: true,
+  watchClipboard: false,
+  autoExtractZip: false,
+  updateMode: "notify",
+  hostRules: [],
+  proxy: {
+    enabled: false,
+    url: "",
+    bypassHosts: [],
+  },
   schedule: {
     enabled: false,
     startMinutes: 0,
@@ -482,6 +525,7 @@ export type ConversionSettings = {
   rotate: 0 | 90 | 180 | 270;
   flipHorizontal: boolean;
   flipVertical: boolean;
+  hardwareAcceleration?: boolean;
 };
 export type ConversionCrop = { x: number; y: number; width: number; height: number };
 /** Mirrors `zoltraak_core::remux::manager::QueueState`. */
@@ -691,7 +735,8 @@ export const engine = {
     headers?: [string, string][],
     /** Whether to auto-send to Discord upon completion. */
     autoDiscord?: boolean,
-  ) => command<string>("add_download", { url, directory, connections, filename, headers, autoDiscord }),
+    priority?: number,
+  ) => command<string>("add_download", { url, directory, connections, filename, headers, autoDiscord, priority }),
 
   /** The name a link would save under, and whether that is a web page. */
   inspectLink: (url: string, headers?: [string, string][]) =>
@@ -699,6 +744,13 @@ export const engine = {
 
   pause: (id: string) => command<void>("pause_download", { id }),
   resume: (id: string) => command<void>("resume_download", { id }),
+  updateDownloadUrl: (id: string, url: string) =>
+    command<void>("update_download_url", { id, url }),
+  verifyFileChecksum: (path: string, algorithm: string, expected?: string) =>
+    command<ChecksumResult>("verify_file_checksum", { path, algorithm, expected }),
+  detectHwEncoders: () => command<string[]>("detect_hw_encoders"),
+  testProxyConnection: (url: string) => command<string>("test_proxy_connection", { url }),
+  proxyStartupWarning: () => command<string | null>("proxy_startup_warning"),
   remove: (id: string, deleteFile = false) => command<void>("remove_download", { id, deleteFile }),
   reveal: (id: string) => command<void>("reveal_download", { id }),
   fileStatus: (id: string) => command<OutputStatus>("download_file_status", { id }),
@@ -794,6 +846,7 @@ export const engine = {
   checkForUpdates: () => command<UpdateInfo>("check_for_updates"),
   downloadUpdate: () => command<boolean>("download_update"),
   updateProgress: () => command<UpdateProgress | null>("update_progress"),
+  updateStatus: () => command<{ lastChecked: number | null; available: { version: string; body: string | null } | null }>("update_status"),
   installOnNextStart: () => command<void>("install_on_next_start"),
   installAndRestart: () => command<void>("install_and_restart"),
   getAppVersion: () => command<string>("get_app_version"),
@@ -1091,6 +1144,10 @@ export function onUpdateReady(handler: (payload: { version: string }) => void): 
   return listenEvent<{ version: string }>(EVENT_UPDATE_READY, handler);
 }
 
+export function onUpdateError(handler: (payload: { version: string; error: string }) => void): () => void {
+  return listenEvent<{ version: string; error: string }>(EVENT_UPDATE_ERROR, handler);
+}
+
 function listenEvent<T>(eventName: string, handler: (payload: T) => void): () => void {
   let stop: (() => void) | undefined;
   let cancelled = false;
@@ -1147,6 +1204,33 @@ export function onMusicPrefill(handler: (payload: MusicPrefillPayload) => void):
       try {
         const { listen } = await import("@tauri-apps/api/event");
         const unlisten = await listen<MusicPrefillPayload>(MUSIC_PREFILL_EVENT, (event) =>
+          handler(event.payload),
+        );
+        if (cancelled) unlisten();
+        else stop = unlisten;
+      } catch {
+        // Event listening fallback or permission denied
+      }
+    })();
+  }
+
+  return () => {
+    cancelled = true;
+    stop?.();
+  };
+}
+
+export type ZipExtractReport = { ok: boolean; title: string; message: string };
+
+export function onZipExtracted(handler: (report: ZipExtractReport) => void): () => void {
+  let stop: (() => void) | undefined;
+  let cancelled = false;
+
+  if (hasEngine()) {
+    void (async () => {
+      try {
+        const { listen } = await import("@tauri-apps/api/event");
+        const unlisten = await listen<ZipExtractReport>("zoltraak://zip-extracted", (event) =>
           handler(event.payload),
         );
         if (cancelled) unlisten();

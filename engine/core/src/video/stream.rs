@@ -346,7 +346,7 @@ pub async fn download_single_with_progress(
         }
     }
 
-    let mut file = if appending {
+    let file = if appending {
         let file = tokio::fs::OpenOptions::new()
             .write(true)
             .open(dest)
@@ -364,6 +364,7 @@ pub async fn download_single_with_progress(
             source,
         })?
     };
+    let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
 
     let mut stream = response.bytes_stream();
     let mut total = if appending { resume_from } else { 0 };
@@ -372,11 +373,16 @@ pub async fn download_single_with_progress(
         let next = tokio::select! {
             biased;
             _ = options.cancel.cancelled() => None,
-            item = stream.next() => item,
+            item = tokio::time::timeout(Duration::from_secs(30), stream.next()) => {
+                match item {
+                    Ok(item) => item,
+                    Err(_) => return Err(Error::NetworkTimeout),
+                }
+            }
         };
         let Some(item) = next else {
             if options.cancel.is_cancelled() {
-                file.flush().await.map_err(|source| Error::Io { path: dest.to_path_buf(), source })?;
+                writer.flush().await.map_err(|source| Error::Io { path: dest.to_path_buf(), source })?;
                 return Ok(StreamOutcome::Paused(StreamProgress {
                     segments_done: 0,
                     bytes: total,
@@ -387,18 +393,28 @@ pub async fn download_single_with_progress(
         };
         let bytes = item?;
 
-        // Same throttle as the segment path: a plain `.mp4` from a CDN is just
-        // as much of the user's bandwidth as an HLS rendition, and a cap that
-        // applied to only one of them would be a cap the user cannot predict.
         if let Some(limiter) = &options.limiter {
-            let mut guard = limiter.lock().await;
-            let delay = guard.delay_for(bytes.len() as u64, Instant::now());
+            let delay = {
+                let mut guard = limiter.lock().await;
+                guard.delay_for(bytes.len() as u64, Instant::now())
+            };
             if delay > Duration::ZERO {
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    biased;
+                    _ = options.cancel.cancelled() => {
+                        writer.flush().await.map_err(|source| Error::Io { path: dest.to_path_buf(), source })?;
+                        return Ok(StreamOutcome::Paused(StreamProgress {
+                            segments_done: 0,
+                            bytes: total,
+                            fingerprint: Some(identity.clone()),
+                        }));
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
             }
         }
 
-        file.write_all(&bytes).await.map_err(|source| Error::Io {
+        writer.write_all(&bytes).await.map_err(|source| Error::Io {
             path: dest.to_path_buf(),
             source,
         })?;
@@ -411,7 +427,7 @@ pub async fn download_single_with_progress(
         }
     }
 
-    file.flush().await.map_err(|source| Error::Io {
+    writer.flush().await.map_err(|source| Error::Io {
         path: dest.to_path_buf(),
         source,
     })?;
@@ -522,7 +538,128 @@ pub async fn download_ranged_with_options(
     }
     let identity = format!("{}-{}-{}", segments.len(), plan.identity, chunk);
     let concurrency = options.segments.concurrency.clamp(1, YT_MAX_CONCURRENCY);
-    download_segments(client, &segments, identity, concurrency, Some(plan.total), headers, dest, on_progress, options).await
+    if segments.is_empty() {
+        return Err(Error::InvalidInput("stream has no segments to download".into()));
+    }
+
+    let resume = resolve_resume(&options.resume, &identity, segments.len(), dest).await;
+    let skip = resume.segments_done;
+
+    let mut file = if resume.is_fresh_start() {
+        let dest_buf = dest.to_path_buf();
+        let total_len = plan.total;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let f = std::fs::File::create(&dest_buf).map_err(|source| Error::Io {
+                path: dest_buf.clone(),
+                source,
+            })?;
+            f.set_len(total_len).map_err(|source| Error::Io {
+                path: dest_buf,
+                source,
+            })?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| Error::Io {
+            path: dest.to_path_buf(),
+            source: std::io::Error::other(e.to_string()),
+        })??;
+        tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(dest)
+            .await
+            .map_err(|source| Error::Io { path: dest.to_path_buf(), source })?
+    } else {
+        tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(dest)
+            .await
+            .map_err(|source| Error::Io { path: dest.to_path_buf(), source })?
+    };
+
+    let progress = ConcatProgress {
+        received: AtomicU64::new(resume.bytes),
+        estimated_total: AtomicU64::new(plan.total),
+        exact_total: true,
+        callback: on_progress,
+    };
+
+    let owned_segments: Vec<(usize, Segment)> = segments
+        .iter()
+        .enumerate()
+        .skip(skip)
+        .map(|(idx, seg)| (idx, seg.clone()))
+        .collect();
+    let mut fetches = futures_util::stream::iter(owned_segments)
+        .map(|(idx, segment)| {
+            let progress = &progress;
+            async move {
+                let res = fetch_segment(client, &segment, headers, options, progress).await;
+                (idx, res)
+            }
+        })
+        .buffer_unordered(concurrency);
+
+    let mut done = vec![false; segments.len()];
+    for slot in done.iter_mut().take(skip) {
+        *slot = true;
+    }
+    let mut contiguous_done = skip;
+    let mut contiguous_bytes = resume.bytes;
+
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = options.cancel.cancelled() => None,
+            item = fetches.next() => item,
+        };
+
+        let Some((idx, segment)) = next else {
+            if options.cancel.is_cancelled() {
+                file.flush().await.map_err(|source| Error::Io { path: dest.to_path_buf(), source })?;
+                return Ok(StreamOutcome::Paused(StreamProgress {
+                    segments_done: contiguous_done,
+                    bytes: contiguous_bytes,
+                    fingerprint: Some(identity),
+                }));
+            }
+            break;
+        };
+
+        let bytes = match segment {
+            Ok(bytes) => bytes,
+            Err(Error::UnexpectedStatus { status: status @ (401 | 403 | 410), url }) => {
+                file.flush().await.map_err(|source| Error::Io { path: dest.to_path_buf(), source })?;
+                return Ok(StreamOutcome::Refused {
+                    progress: StreamProgress {
+                        segments_done: contiguous_done,
+                        bytes: contiguous_bytes,
+                        fingerprint: Some(identity),
+                    },
+                    status,
+                    url,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+
+        let offset = (idx as u64) * chunk;
+        file.seek(SeekFrom::Start(offset))
+            .await
+            .map_err(|source| Error::Io { path: dest.to_path_buf(), source })?;
+        file.write_all(&bytes)
+            .await
+            .map_err(|source| Error::Io { path: dest.to_path_buf(), source })?;
+
+        done[idx] = true;
+        while contiguous_done < segments.len() && done[contiguous_done] {
+            contiguous_done += 1;
+            contiguous_bytes = ((contiguous_done as u64) * chunk).min(plan.total);
+        }
+    }
+
+    file.flush().await.map_err(|source| Error::Io { path: dest.to_path_buf(), source })?;
+    Ok(StreamOutcome::Completed { bytes: plan.total })
 }
 
 /// Shared state for one concat run: what has arrived, how big the whole thing
@@ -690,7 +827,13 @@ async fn download_segments(
             }
             Err(e) => return Err(e),
         };
+        // A segment arrives whole, so there is nothing to batch. Flushing it
+        // keeps the file in step with the position a pause will report.
         file.write_all(&bytes).await.map_err(|source| Error::Io {
+            path: dest.to_path_buf(),
+            source,
+        })?;
+        file.flush().await.map_err(|source| Error::Io {
             path: dest.to_path_buf(),
             source,
         })?;
@@ -811,25 +954,27 @@ async fn fetch_segment_once(
         _ => None,
     };
 
-    let mut out = Vec::new();
+    let initial_cap = response
+        .content_length()
+        .unwrap_or(0)
+        .min(16 * 1024 * 1024) as usize;
+    let mut out = Vec::with_capacity(initial_cap);
     let mut attempt_bytes = 0u64;
     let mut stream = response.bytes_stream();
     let mut pos = 0u64;
 
     let outcome = async {
-        while let Some(item) = stream.next().await {
+        while let Some(item) = tokio::time::timeout(Duration::from_secs(15), stream.next())
+            .await
+            .map_err(|_| Error::NetworkTimeout)?
+        {
             let bytes = item?;
 
-            // Throttled after the bytes are already off the wire — there is no
-            // way to un-receive a TCP payload that has arrived. Delaying here
-            // slows the next `stream.next()`, which is what actually applies
-            // back pressure. The lock is held across the sleep for the reason
-            // given on `RateLimit::delay_for`: releasing it early would let
-            // every in-flight segment sleep in parallel, so `concurrency`
-            // streams would add up to `concurrency` times the cap.
             if let Some(limiter) = &options.limiter {
-                let mut guard = limiter.lock().await;
-                let delay = guard.delay_for(bytes.len() as u64, Instant::now());
+                let delay = {
+                    let mut guard = limiter.lock().await;
+                    guard.delay_for(bytes.len() as u64, Instant::now())
+                };
                 if delay > Duration::ZERO {
                     tokio::time::sleep(delay).await;
                 }
@@ -862,6 +1007,11 @@ async fn fetch_segment_once(
             let added = to_write.len() as u64;
             let total = progress.received.fetch_add(added, Ordering::Relaxed) + added;
             progress.report(total);
+        }
+        // A well-formed response can still carry less (or more) than the range
+        // asked for. Written at a fixed offset, that would corrupt the file.
+        if segment.range.is_some_and(|(_, length)| out.len() as u64 != length) {
+            return Err(Error::IncompleteResponse);
         }
         Ok::<(), Error>(())
     }

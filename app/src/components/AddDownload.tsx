@@ -53,7 +53,7 @@ export function AddDownload({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onSubmit: (urls: string[], directory?: string) => Promise<AddResult>;
+  onSubmit: (urls: string[], directory?: string, opts?: { connections?: number; priority?: number }) => Promise<AddResult>;
   destination: string | null;
   onWorkingDirectoryChange?: (directory: string | null) => void;
   disabled?: boolean;
@@ -70,6 +70,9 @@ export function AddDownload({
   // should not have to re-pick it for every link.
   const [chosen, setChosen] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
+  const [connections, setConnections] = useState<number | undefined>(undefined);
+  const [priority, setPriority] = useState<number>(0);
+  const fileImportRef = useRef<HTMLInputElement>(null);
   const localRef = useRef<HTMLTextAreaElement>(null);
   const inputRef = externalRef ?? localRef;
 
@@ -117,7 +120,7 @@ export function AddDownload({
     if (!selectedUrls.length) return;
     setBusy(true); setAdded(0); setFailures([]);
     try {
-      const response = await onSubmit(selectedUrls, chosen ?? undefined);
+      const response = await onSubmit(selectedUrls, chosen ?? undefined, { connections, priority });
       const result: BatchResult = typeof response === "boolean"
         ? { added: response ? selectedUrls : [], failed: response ? [] : selectedUrls.map(url => ({ url, error: "The engine rejected this link." })) }
         : response;
@@ -228,8 +231,55 @@ export function AddDownload({
         </button>
       </div>
 
-      <div className="mt-1.5 flex items-center gap-2">
+      <div className="mt-1.5 flex flex-wrap items-center gap-2">
         <AppVersion />
+        <input
+          ref={fileImportRef}
+          type="file"
+          accept=".txt,.csv"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = "";
+            if (!file) return;
+            void file.text().then((content) => {
+              setText((prev) => (prev.trim() ? `${prev.trim()}\n${content}` : content));
+            });
+          }}
+        />
+        <button
+          type="button"
+          onClick={() => fileImportRef.current?.click()}
+          disabled={disabled || busy}
+          title="Import URLs from a .txt or .csv file"
+          className="focus-ring legend shrink-0 rounded-hw border border-edge px-1.5 py-0.5 text-[11px] text-ink-faint hover:border-edge-strong hover:text-ink disabled:opacity-45"
+        >
+          Import .txt
+        </button>
+        <select
+          aria-label="Connections override"
+          value={connections ?? ""}
+          onChange={(e) => setConnections(e.target.value ? Number(e.target.value) : undefined)}
+          className="recess focus-ring rounded-hw px-1.5 py-0.5 font-mono text-[11px] text-ink-dim"
+        >
+          <option value="">Conn: Auto</option>
+          <option value="1">1 conn</option>
+          <option value="2">2 conn</option>
+          <option value="4">4 conn</option>
+          <option value="8">8 conn</option>
+          <option value="16">16 conn</option>
+          <option value="32">32 conn</option>
+        </select>
+        <select
+          aria-label="Priority override"
+          value={priority}
+          onChange={(e) => setPriority(Number(e.target.value))}
+          className="recess focus-ring rounded-hw px-1.5 py-0.5 font-mono text-[11px] text-ink-dim"
+        >
+          <option value={0}>Priority: Normal</option>
+          <option value={10}>Priority: High</option>
+          <option value={-10}>Priority: Low</option>
+        </select>
         {/*
           Where the file lands, stated on the line that sends it and changeable
           from there — it occupies the hint's slot rather than crowding in

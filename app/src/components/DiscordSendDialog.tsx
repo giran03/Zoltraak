@@ -129,7 +129,9 @@ export function DiscordSendDialog({ items, onClose, onSettings, onQueued }: {
     finally { submitting.current = false; setBusy(false); }
   };
   return <dialog ref={dialog} aria-labelledby={title} className="shortcut-dialog discord-send-dialog t-modal"
-    onCancel={event => { if (submitting.current || changingMode.current) event.preventDefault(); }} onClose={onClose}>
+    onCancel={event => { if (submitting.current || changingMode.current) event.preventDefault(); }}
+    // `close` arrives a task late: StrictMode's effect replay has reopened the dialog by then.
+    onClose={event => { if (!event.currentTarget.open) onClose(); }}>
     <div className="flex min-h-0 flex-col">
       <header className="flex items-start gap-3 border-b border-edge px-5 py-4 sm:px-6">
         <Discord className="mt-1 size-5 shrink-0 text-route" />

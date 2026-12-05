@@ -20,6 +20,7 @@ mod instagram;
 pub mod media_tools;
 mod migrations;
 pub mod model;
+pub mod motw;
 pub mod music;
 pub mod probe;
 pub mod queue;
@@ -47,7 +48,7 @@ pub use remux::manager::{NewRemux, RemuxJob, RemuxJobState, RemuxManager};
 pub use remux::{Container, MediaInfo, Plan as RemuxPlan, StreamAction};
 pub use runner::{Runner, RunnerConfig, RunSummary};
 pub use session::{SessionSummary, SessionVault, SiteSession};
-pub use settings::{CompletionAction, DiscordMode, DiscordSettings, EngineSettings, TimeWindow};
+pub use settings::{CompletionAction, DiscordMode, DiscordSettings, EngineSettings, TimeWindow, UpdateMode};
 pub use speed::SharedRateLimit;
 pub use supervisor::{DownloadSnapshot, Supervisor};
 pub use vault::SecretVault;
@@ -69,10 +70,11 @@ pub fn default_connections(size: Option<u64>) -> u8 {
         // An unknown length means no `Content-Length`, so the file cannot be
         // split into ranges at all.
         None => 1,
-        Some(n) if n < 20 * MB => 1,
-        Some(n) if n < 100 * MB => 4,
-        Some(n) if n < GB => 8,
-        Some(n) if n < 20 * GB => 16,
+        Some(n) if n < 2 * MB => 1,
+        Some(n) if n < 10 * MB => 2,
+        Some(n) if n < 50 * MB => 4,
+        Some(n) if n < 500 * MB => 8,
+        Some(n) if n < 10 * GB => 16,
         Some(_) => 32,
     }
 }
@@ -91,18 +93,20 @@ mod tests {
 
     #[test]
     fn connection_tiers_match_plan() {
-        assert_eq!(default_connections(Some(5 * MB)), 1);
-        assert_eq!(default_connections(Some(50 * MB)), 4);
-        assert_eq!(default_connections(Some(500 * MB)), 8);
+        assert_eq!(default_connections(Some(MB)), 1);
+        assert_eq!(default_connections(Some(5 * MB)), 2);
+        assert_eq!(default_connections(Some(25 * MB)), 4);
+        assert_eq!(default_connections(Some(250 * MB)), 8);
         assert_eq!(default_connections(Some(5 * GB)), 16);
-        assert_eq!(default_connections(Some(50 * GB)), 32);
+        assert_eq!(default_connections(Some(20 * GB)), 32);
     }
 
     #[test]
     fn tier_boundaries_are_inclusive_downward() {
-        assert_eq!(default_connections(Some(20 * MB)), 4);
-        assert_eq!(default_connections(Some(100 * MB)), 8);
-        assert_eq!(default_connections(Some(GB)), 16);
-        assert_eq!(default_connections(Some(20 * GB)), 32);
+        assert_eq!(default_connections(Some(2 * MB)), 2);
+        assert_eq!(default_connections(Some(10 * MB)), 4);
+        assert_eq!(default_connections(Some(50 * MB)), 8);
+        assert_eq!(default_connections(Some(500 * MB)), 16);
+        assert_eq!(default_connections(Some(10 * GB)), 32);
     }
 }

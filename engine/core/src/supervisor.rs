@@ -48,6 +48,8 @@ pub struct DownloadSnapshot {
     pub priority: i64,
     pub error: Option<String>,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments: Option<Vec<crate::model::SegmentProgress>>,
 }
 
 impl DownloadSnapshot {
@@ -55,20 +57,26 @@ impl DownloadSnapshot {
         // A live sample is fresher than the row, which is only flushed on a
         // timer, so an active download would otherwise appear to stutter.
         let downloaded = live
+            .as_ref()
             .map(|p| p.downloaded_bytes)
             .unwrap_or(item.downloaded_bytes)
             .max(item.downloaded_bytes);
-        let total = live.and_then(|p| p.total_bytes).or(item.total_bytes);
+        let total = live.as_ref().and_then(|p| p.total_bytes).or(item.total_bytes);
 
         // Use the live active connection count when bytes are moving; fall back
         // to the planned count from the queue row for queued / finished items.
         let connections = live
+            .as_ref()
             .filter(|p| p.active_connections > 0)
             .map(|p| p.active_connections)
             .unwrap_or_else(|| {
                 item.connections
                     .unwrap_or_else(|| crate::default_connections(total))
             });
+
+        let bytes_per_second = live.as_ref().map(|p| p.bytes_per_second).unwrap_or(0);
+        let eta_seconds = live.as_ref().and_then(|p| p.eta_secs());
+        let segments = live.and_then(|p| p.segments);
 
         Self {
             id: item.id.to_string(),
@@ -79,12 +87,13 @@ impl DownloadSnapshot {
             total_bytes: total,
             downloaded_bytes: downloaded,
             // Rate and ETA only mean something while bytes are moving.
-            bytes_per_second: live.map(|p| p.bytes_per_second).unwrap_or(0),
-            eta_seconds: live.and_then(|p| p.eta_secs()),
+            bytes_per_second,
+            eta_seconds,
             connections,
             priority: item.priority,
             error: item.error.clone(),
             created_at: item.created_at.to_rfc3339(),
+            segments,
         }
     }
 }
@@ -254,7 +263,7 @@ impl Supervisor {
         Ok(items
             .iter()
             .map(|item| {
-                DownloadSnapshot::new(item, active.get(&item.id).and_then(|a| a.progress))
+                DownloadSnapshot::new(item, active.get(&item.id).and_then(|a| a.progress.clone()))
             })
             .collect())
     }
@@ -274,7 +283,7 @@ impl Supervisor {
         for id in ids {
             match self.inner.queue.get(id).await {
                 Ok(item) => {
-                    let live = self.inner.active.lock().expect("supervisor mutex poisoned").get(&id).and_then(|a| a.progress);
+                    let live = self.inner.active.lock().expect("supervisor mutex poisoned").get(&id).and_then(|a| a.progress.clone());
                     rows.push(DownloadSnapshot::new(&item, live));
                 }
                 Err(Error::NotFound(_)) => {}
@@ -307,6 +316,28 @@ impl Supervisor {
             return Ok(());
         }
         self.inner.queue.set_state(id, DownloadState::Waiting).await?;
+        self.inner.changed();
+        Ok(())
+    }
+
+    /// Swap an expired download URL (and optionally headers) while keeping the
+    /// partial file and resume sidecar intact, then requeue as `waiting`.
+    pub async fn update_download_url(
+        &self,
+        id: DownloadId,
+        url: String,
+        headers: Option<crate::Headers>,
+    ) -> Result<()> {
+        let item = self.inner.queue.update_url(id, &url, headers.as_ref()).await?;
+        let path = item.directory.join(&item.filename);
+        let new_url = item.url.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(mut state) = crate::resume::ResumeState::load(&path) {
+                state.url = new_url;
+                let _ = state.save(&path);
+            }
+        })
+        .await;
         self.inner.changed();
         Ok(())
     }
@@ -379,6 +410,13 @@ impl Supervisor {
     /// picked up on the loop's next wake rather than waiting out the idle
     /// poll.
     pub async fn update_settings(&self, settings: EngineSettings) -> Result<()> {
+        // Only a changed proxy is checked: an already-saved bad one must not
+        // block unrelated settings from being edited.
+        // Compared with the stored copy, which is current even before the
+        // supervisor loop has loaded it.
+        if self.inner.queue.load_settings().await?.proxy != settings.proxy {
+            let _ = crate::downloader::apply_proxy(reqwest::Client::builder(), &settings.proxy)?;
+        }
         self.inner.queue.save_settings(&settings).await?;
         self.inner
             .downloader
@@ -479,6 +517,24 @@ async fn supervise(inner: Arc<Inner>) {
 
                     inner.bump();
                     tracing::info!(%id, url = %item.url, "starting");
+                    let mut item = item;
+                    if let Ok(parsed) = reqwest::Url::parse(&item.url) {
+                        if let Some(host) = parsed.host_str() {
+                            let host_lower = host.to_ascii_lowercase();
+                            let settings = inner.settings.read().expect("settings mutex poisoned");
+                            if let Some(rule) = settings.host_rules.iter().find(|r| {
+                                let dom = r.domain.trim().to_ascii_lowercase();
+                                !dom.is_empty()
+                                    && (host_lower == dom || host_lower.ends_with(&format!(".{dom}")))
+                            }) {
+                                if let Some(cap) = rule.max_connections.filter(|&c| c > 0) {
+                                    item.connections = Some(
+                                        item.connections.map_or(cap, |c| c.min(cap)),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     let hook = inner.observe(id);
                     let finished = inner.finished.get().cloned();
                     let downloader = Arc::clone(&inner.downloader);

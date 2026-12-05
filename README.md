@@ -169,6 +169,10 @@ Browser sessions shared by the extension are treated like your browser's own coo
 - **Never stored with downloads** and never logged.
 - **Removable** — saved browser sessions can be deleted at any time.
 
+By default Zoltraak checks GitHub for a new release and only tells you; it
+downloads and installs when you ask. Under **Settings → Updates** you can turn
+checks off or let updates install automatically while the computer is idle.
+
 <br>
 
 ---

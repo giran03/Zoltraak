@@ -907,16 +907,21 @@
     }
 
     mount();
+    categories = result.categories || [];
+    defaultDir = result.defaultDirectory || "";
     if (current && drafts.some((d) => d.id === current.id)) {
       const idx = drafts.findIndex((d) => d.id === current.id);
       field("queue-badge").textContent = drafts.length > 1 ? `${idx + 1} of ${drafts.length} pending` : "";
       field("queue-badge").hidden = drafts.length <= 1;
+      const selectedCatId = field("category").value;
+      const keepCat = selectedCatId && categories.some((c) => c.enabled && String(c.id) === selectedCatId) ? selectedCatId : "";
+      renderCategoryOptions(keepCat);
+      renderChips();
+      updatePreview();
       return;
     }
 
     current = drafts[0];
-    categories = result.categories || [];
-    defaultDir = result.defaultDirectory || "";
 
     const extMatch = current.filename.match(/\.[0-9a-z]+$/i);
     originalExt = extMatch ? extMatch[0] : "";
@@ -998,8 +1003,10 @@
 
     const isManual = field("manual-override").checked;
     const remember = isManual && field("remember-dir")?.checked;
-    let dir = isManual ? cleanPath(field("directory").value) : "";
+    const catVal = field("category").value;
+    let dir = "";
     if (isManual) {
+      dir = cleanPath(field("directory").value);
       if (!dir) {
         field("error").textContent = "Please enter a destination folder path, or uncheck manual folder.";
         field("directory").focus();
@@ -1009,6 +1016,12 @@
         field("error").textContent = "Enter an absolute folder path (e.g. C:\\Downloads or /home/...).";
         field("directory").focus();
         return;
+      }
+    } else if (catVal) {
+      const selectedCat = categories.find((c) => String(c.id) === catVal);
+      const catDir = cleanPath(selectedCat?.directory);
+      if (catDir && isAbsolute(catDir)) {
+        dir = catDir;
       }
     }
 

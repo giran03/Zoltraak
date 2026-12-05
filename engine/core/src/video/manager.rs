@@ -1044,68 +1044,213 @@ impl VideoManager {
                 self.save_resume(id, resume).await;
             }
 
-            if !resume.video_done {
-                let cb = make_progress_cb(0);
-                let mut options = self.stream_options(&resume.video, cancel, concurrency);
-                options.live_seconds = format.download_options.as_ref().and_then(|o| o.live_seconds);
-                let outcome =
-                    super::stream::fetch_with_progress(&self.client, video_url, &headers, &video_tmp, Some(&cb), &options).await?;
+            if !resume.video_done && !resume.audio_done {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                let v_bytes = Arc::new(AtomicU64::new(resume.video.bytes));
+                let a_bytes = Arc::new(AtomicU64::new(resume.audio.bytes));
+                let v_total = Arc::new(AtomicU64::new(0));
+                let a_total = Arc::new(AtomicU64::new(0));
+                let meter = Arc::new(std::sync::Mutex::new((
+                    SpeedMeter::default(),
+                    std::time::Instant::now(),
+                    resume.video.bytes + resume.audio.bytes,
+                )));
+                let mgr = self.clone();
+                let vb_pub = Arc::clone(&v_bytes);
+                let ab_pub = Arc::clone(&a_bytes);
+                let vt_pub = Arc::clone(&v_total);
+                let at_pub = Arc::clone(&a_total);
+                let publish_combined = move || {
+                    let now = std::time::Instant::now();
+                    let downloaded = vb_pub.load(Ordering::Relaxed) + ab_pub.load(Ordering::Relaxed);
+                    let vt = vt_pub.load(Ordering::Relaxed);
+                    let at = at_pub.load(Ordering::Relaxed);
+                    let total = if vt > 0 && at > 0 { Some(vt + at) } else { None };
+                    let rate = {
+                        let mut guard = meter.lock().unwrap();
+                        let delta = downloaded.saturating_sub(guard.2);
+                        guard.2 = downloaded;
+                        guard.0.record(delta, now);
+                        if now.duration_since(guard.1) < std::time::Duration::from_millis(100) {
+                            return;
+                        }
+                        guard.1 = now;
+                        guard.0.bytes_per_second()
+                    };
+                    let mgr = mgr.clone();
+                    tokio::spawn(async move {
+                        mgr.update_live(id, downloaded, total, rate).await;
+                    });
+                };
 
-                match outcome {
-                    StreamOutcome::Paused(progress) => {
-                        resume.video = progress;
-                        return self.park(id, plan, resume).await;
+                let v_b = Arc::clone(&v_bytes);
+                let v_t = Arc::clone(&v_total);
+                let pub_v = publish_combined.clone();
+                let v_cb = move |tick: StreamTick| {
+                    v_b.store(tick.bytes, Ordering::Relaxed);
+                    if let Some(t) = tick.total { v_t.store(t, Ordering::Relaxed); }
+                    pub_v();
+                };
+
+                let a_b = Arc::clone(&a_bytes);
+                let a_t = Arc::clone(&a_total);
+                let pub_a = publish_combined;
+                let a_cb = move |tick: StreamTick| {
+                    a_b.store(tick.bytes, Ordering::Relaxed);
+                    if let Some(t) = tick.total { a_t.store(t, Ordering::Relaxed); }
+                    pub_a();
+                };
+
+                let pair_cancel = cancel.child_token();
+                let mut v_opts = self.stream_options(&resume.video, &pair_cancel, concurrency);
+                v_opts.live_seconds = format.download_options.as_ref().and_then(|o| o.live_seconds);
+                let a_opts = self.stream_options(&resume.audio, &pair_cancel, concurrency);
+
+                let (v_res, a_res) = tokio::join!(
+                    async {
+                        let res = super::stream::fetch_with_progress(&self.client, video_url, &headers, &video_tmp, Some(&v_cb), &v_opts).await;
+                        if !matches!(res, Ok(StreamOutcome::Completed { .. })) {
+                            pair_cancel.cancel();
+                        }
+                        res
+                    },
+                    async {
+                        let res = super::stream::fetch_with_progress(&self.client, audio_url, &headers, &audio_tmp, Some(&a_cb), &a_opts).await;
+                        if !matches!(res, Ok(StreamOutcome::Completed { .. })) {
+                            pair_cancel.cancel();
+                        }
+                        res
                     }
-                    StreamOutcome::Refused { progress, status, url } => {
-                        resume.video = progress;
-                        self.save_resume(id, resume).await;
-                        return Err(Error::UnexpectedStatus { status, url });
+                );
+
+                // Record any completed/paused state from both streams before returning errors.
+                let mut refused: Option<(u16, String)> = None;
+                let mut paused = false;
+                if let Ok(ref out) = v_res {
+                    match out {
+                        StreamOutcome::Completed { .. } if out.bytes() > 0 => {
+                            resume.video = StreamProgress::default();
+                            resume.video_done = true;
+                        }
+                        StreamOutcome::Paused(p) => {
+                            resume.video = p.clone();
+                            paused = true;
+                        }
+                        StreamOutcome::Refused { progress, status, url } => {
+                            resume.video = progress.clone();
+                            refused = Some((*status, url.clone()));
+                        }
+                        StreamOutcome::Completed { .. } => {}
                     }
-                    StreamOutcome::Completed { .. } => {}
                 }
-                if outcome.bytes() == 0 {
+                if let Ok(ref out) = a_res {
+                    match out {
+                        StreamOutcome::Completed { .. } if out.bytes() > 0 => {
+                            resume.audio = StreamProgress::default();
+                            resume.audio_done = true;
+                        }
+                        StreamOutcome::Paused(p) => {
+                            resume.audio = p.clone();
+                            paused = true;
+                        }
+                        StreamOutcome::Refused { progress, status, url } => {
+                            resume.audio = progress.clone();
+                            if refused.is_none() {
+                                refused = Some((*status, url.clone()));
+                            }
+                        }
+                        StreamOutcome::Completed { .. } => {}
+                    }
+                }
+
+                if cancel.is_cancelled() || (paused && refused.is_none() && v_res.is_ok() && a_res.is_ok()) {
+                    return self.park(id, plan, resume).await;
+                }
+                if let Some((status, url)) = refused {
+                    self.save_resume(id, resume).await;
+                    return Err(Error::UnexpectedStatus { status, url });
+                }
+                let v_out = v_res?;
+                let a_out = a_res?;
+                if v_out.bytes() == 0 {
                     let _ = tokio::fs::remove_file(&video_tmp).await;
                     return Err(Error::InvalidInput(
                         "Downloaded 0 bytes — video stream may have expired or requires login".into(),
                     ));
                 }
-                resume.video = StreamProgress::default();
-                resume.video_done = true;
-                self.update(id, |job| job.downloaded_bytes = outcome.bytes()).await;
-                self.save_resume(id, resume).await;
-            }
-
-            let video_bytes = tokio::fs::metadata(&video_tmp).await.map(|m| m.len()).unwrap_or(0);
-
-            if !resume.audio_done {
-                let cb = make_progress_cb(video_bytes);
-                let options = self.stream_options(&resume.audio, cancel, concurrency);
-                let outcome =
-                    super::stream::fetch_with_progress(&self.client, audio_url, &headers, &audio_tmp, Some(&cb), &options).await?;
-
-                match outcome {
-                    StreamOutcome::Paused(progress) => {
-                        resume.audio = progress;
-                        return self.park(id, plan, resume).await;
-                    }
-                    StreamOutcome::Refused { progress, status, url } => {
-                        resume.audio = progress;
-                        self.save_resume(id, resume).await;
-                        return Err(Error::UnexpectedStatus { status, url });
-                    }
-                    StreamOutcome::Completed { .. } => {}
-                }
-                if outcome.bytes() == 0 {
+                if a_out.bytes() == 0 {
                     let _ = tokio::fs::remove_file(&video_tmp).await;
                     let _ = tokio::fs::remove_file(&audio_tmp).await;
                     return Err(Error::InvalidInput(
                         "Downloaded 0 bytes — audio stream may have expired or requires login".into(),
                     ));
                 }
-                resume.audio = StreamProgress::default();
-                resume.audio_done = true;
-                self.update(id, |job| job.downloaded_bytes = video_bytes + outcome.bytes()).await;
+                self.update(id, |job| job.downloaded_bytes = v_out.bytes() + a_out.bytes()).await;
                 self.save_resume(id, resume).await;
+            } else {
+                if !resume.video_done {
+                    let cb = make_progress_cb(0);
+                    let mut options = self.stream_options(&resume.video, cancel, concurrency);
+                    options.live_seconds = format.download_options.as_ref().and_then(|o| o.live_seconds);
+                    let outcome =
+                        super::stream::fetch_with_progress(&self.client, video_url, &headers, &video_tmp, Some(&cb), &options).await?;
+
+                    match outcome {
+                        StreamOutcome::Paused(progress) => {
+                            resume.video = progress;
+                            return self.park(id, plan, resume).await;
+                        }
+                        StreamOutcome::Refused { progress, status, url } => {
+                            resume.video = progress;
+                            self.save_resume(id, resume).await;
+                            return Err(Error::UnexpectedStatus { status, url });
+                        }
+                        StreamOutcome::Completed { .. } => {}
+                    }
+                    if outcome.bytes() == 0 {
+                        let _ = tokio::fs::remove_file(&video_tmp).await;
+                        return Err(Error::InvalidInput(
+                            "Downloaded 0 bytes — video stream may have expired or requires login".into(),
+                        ));
+                    }
+                    resume.video = StreamProgress::default();
+                    resume.video_done = true;
+                    self.update(id, |job| job.downloaded_bytes = outcome.bytes()).await;
+                    self.save_resume(id, resume).await;
+                }
+
+                let video_bytes = tokio::fs::metadata(&video_tmp).await.map(|m| m.len()).unwrap_or(0);
+
+                if !resume.audio_done {
+                    let cb = make_progress_cb(video_bytes);
+                    let options = self.stream_options(&resume.audio, cancel, concurrency);
+                    let outcome =
+                        super::stream::fetch_with_progress(&self.client, audio_url, &headers, &audio_tmp, Some(&cb), &options).await?;
+
+                    match outcome {
+                        StreamOutcome::Paused(progress) => {
+                            resume.audio = progress;
+                            return self.park(id, plan, resume).await;
+                        }
+                        StreamOutcome::Refused { progress, status, url } => {
+                            resume.audio = progress;
+                            self.save_resume(id, resume).await;
+                            return Err(Error::UnexpectedStatus { status, url });
+                        }
+                        StreamOutcome::Completed { .. } => {}
+                    }
+                    if outcome.bytes() == 0 {
+                        let _ = tokio::fs::remove_file(&video_tmp).await;
+                        let _ = tokio::fs::remove_file(&audio_tmp).await;
+                        return Err(Error::InvalidInput(
+                            "Downloaded 0 bytes — audio stream may have expired or requires login".into(),
+                        ));
+                    }
+                    resume.audio = StreamProgress::default();
+                    resume.audio_done = true;
+                    self.update(id, |job| job.downloaded_bytes = video_bytes + outcome.bytes()).await;
+                    self.save_resume(id, resume).await;
+                }
             }
 
             self.update(id, |job| job.state = VideoJobState::Merging).await;
@@ -1265,6 +1410,7 @@ impl VideoManager {
     }
 
     async fn finish(&self, id: DownloadId, path: PathBuf) {
+        crate::motw::mark_from_internet(&path);
         self.clear_rate(id).await;
         self.update(id, |job| {
             job.state = VideoJobState::Finished;

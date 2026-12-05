@@ -2,7 +2,7 @@
 publish = false
 name = "zoltraak-app"
 description = "Zoltraak desktop shell"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 license = "MIT"
 rust-version = "1.88"
@@ -29,7 +29,7 @@ tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "process", "sync", "time", "signal"] }
 reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls",
     "stream",
@@ -39,9 +39,11 @@ reqwest = { version = "0.12", default-features = false, features = [
     # Discord delivery: a JSON payload part plus a streamed file part.
     "json",
     "multipart",
+    "socks",
 ] }
 sysinfo = "0.33"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+fs2 = "0.4"
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -57,6 +59,12 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_HiDpi",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_LibraryLoader",
 ] }
 # The same WebView2 bindings Tauri itself uses, to read dropped file paths.
 webview2-com = "0.38"
@@ -70,6 +78,9 @@ windows = "0.61"
 # See engine/vendor/libsqlite3-sys/VENDORED.md.
 [patch.crates-io]
 libsqlite3-sys = { path = "../../engine/vendor/libsqlite3-sys" }
+
+[profile.dev]
+debug = "line-tables-only"
 
 [profile.release]
 lto = "thin"

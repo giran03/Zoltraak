@@ -110,7 +110,14 @@ pub struct Download {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentProgress {
+    pub start: u64,
+    pub end: u64,
+    pub downloaded: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Progress {
     pub id: DownloadId,
     pub downloaded_bytes: u64,
@@ -122,6 +129,8 @@ pub struct Progress {
     /// time; this one grows as the dynamic scaler spawns extra workers and
     /// shrinks as they finish or are stolen away.
     pub active_connections: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments: Option<Vec<SegmentProgress>>,
 }
 
 impl Progress {
@@ -156,6 +165,7 @@ mod tests {
             bytes_per_second: rate,
             state: DownloadState::Downloading,
             active_connections: 0,
+            segments: None,
         }
     }
 

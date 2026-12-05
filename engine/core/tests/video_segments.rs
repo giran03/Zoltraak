@@ -60,6 +60,9 @@ struct Origin {
     /// allowance.
     allowance_per_link: Option<usize>,
     served_per_link: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    /// How many ranged `/file.mp4` responses come back one byte short, as a
+    /// well-formed 206: the headers agree with the truncated body.
+    short_ranges: AtomicU64,
 }
 
 impl Origin {
@@ -76,6 +79,7 @@ impl Origin {
             ignore_range: false,
             allowance_per_link: None,
             served_per_link: std::sync::Mutex::new(std::collections::HashMap::new()),
+            short_ranges: AtomicU64::new(0),
         }
     }
 }
@@ -149,7 +153,10 @@ async fn serve_file(
             let (start, end) = raw.split_once('-').expect("a range");
             let start: usize = start.parse().expect("range start");
             origin.last_range.store(start, Ordering::SeqCst);
-            let end: usize = end.parse::<usize>().map(|e| (e + 1).min(body.len())).unwrap_or(body.len());
+            let mut end: usize = end.parse::<usize>().map(|e| (e + 1).min(body.len())).unwrap_or(body.len());
+            if origin.short_ranges.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                end -= 1;
+            }
             let refused = match origin.allowance_per_link {
                 Some(allowance) => {
                     let mut served = origin.served_per_link.lock().unwrap();
@@ -1078,4 +1085,43 @@ async fn a_refused_link_keeps_its_progress_and_a_fresh_link_continues() {
     }
     assert!(links >= 3, "the allowance forced several links: {links}");
     assert_eq!(std::fs::read(&dest).unwrap(), expected_concatenation(SEGMENT_COUNT), "byte-identical across links");
+}
+
+async fn fetch_with_short_ranges(short: u64, dest: &std::path::Path) -> zoltraak_core::Result<StreamOutcome> {
+    let origin = Origin::new();
+    origin.short_ranges.store(short, Ordering::SeqCst);
+    let addr = spawn_origin(Arc::new(origin)).await;
+    let total = (SEGMENT_LEN * SEGMENT_COUNT) as u64;
+    let plan = ChunkPlan { total, chunk_size: SEGMENT_LEN as u64, identity: "yt:short:137:1:49152".into() };
+    download_ranged_with_options(
+        &reqwest::Client::new(),
+        &format!("http://{addr}/file.mp4"),
+        &plan,
+        &Vec::new(),
+        dest,
+        None,
+        &StreamOptions::default(),
+    )
+    .await
+}
+
+/// The file is reserved at full size up front, so an accepted short chunk
+/// would leave a hole of zeros inside a "finished" download.
+#[tokio::test]
+async fn a_server_that_keeps_returning_short_ranges_fails_the_download() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let result = fetch_with_short_ranges(u64::MAX, &dir.path().join("short.mp4")).await;
+
+    assert!(matches!(result, Err(zoltraak_core::Error::IncompleteResponse)), "expected a short-response error");
+}
+
+#[tokio::test]
+async fn a_single_short_range_is_fetched_again() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dest = dir.path().join("retried.mp4");
+
+    fetch_with_short_ranges(1, &dest).await.expect("the retry succeeds");
+
+    assert_eq!(std::fs::read(&dest).expect("read"), expected_concatenation(SEGMENT_COUNT));
 }

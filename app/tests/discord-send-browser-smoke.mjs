@@ -44,7 +44,7 @@ window.__TAURI_INTERNALS__ = {invoke: async (name,args) => {
 }};
 const item={id:'a',state:'finished',filename:'A very long original download filename that should remain legible in the attachment list.jpg',url:'https://example.com/original',totalBytes:24000000,downloadedBytes:24000000,directory:'',connections:1,bytesPerSecond:0,etaSeconds:null,priority:0,error:null,createdAt:''};
 function App(){const [open,setOpen]=React.useState(true);return query.has('settings')?React.createElement(DiscordSettings,{addToast:t=>window.toasts.push(t)}):React.createElement(React.Fragment,null,React.createElement('button',{id:'outside'},'Outside'),open&&React.createElement(DiscordSendDialog,{items:[item,{...item,id:'b',state:'downloading'}],onClose:()=>{window.dialogClosed=true;setOpen(false)},onSettings:()=>{window.openedSettings=true;setOpen(false)},onQueued:count=>{window.queued=count;setOpen(false)}}));}
-createRoot(document.getElementById('root')).render(React.createElement(App));`;
+createRoot(document.getElementById('root')).render(React.createElement(React.StrictMode,null,React.createElement(App)));`;
 const bundle = await build({stdin:{contents:fixture,resolveDir:root,sourcefile:'fixture.tsx',loader:'tsx'},bundle:true,write:false,format:'iife',platform:'browser',jsx:'automatic'});
 const assets = path.join(root,'dist','assets');
 const css = await readFile(path.join(assets,(await readdir(assets)).find(name=>name.endsWith('.css'))));

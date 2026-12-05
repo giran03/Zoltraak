@@ -31,8 +31,8 @@ use crate::probe::dedupe_filename;
 const DEFAULT_PARALLELISM: usize = 2;
 /// The most runs the user can allow at once.
 pub const MAX_PARALLELISM: usize = 4;
-/// How often a waiting job re-checks whether it is next, in case a wake-up was missed.
-const TURN_POLL: Duration = Duration::from_millis(250);
+/// Safety-net fallback if a turn wake-up were ever missed.
+const TURN_POLL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

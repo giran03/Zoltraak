@@ -3,13 +3,10 @@ import { Section } from "./Controls";
 import { ArrowUpRight, BookOpen, Coffee, Shield } from "./Icons";
 import { Legend } from "./Panel";
 import { engine, openGuide, openLegal, openUrl } from "../lib/engine";
-import { ReleaseNotesDialog } from "./ReleaseNotesDialog";
 import { DeveloperTools } from "./DeveloperTools";
 import type { ToastItem } from "./Toast";
-import { currentRelease } from "../lib/releaseNotes";
 
 export function AboutView({ onAddToast }: { onAddToast?: (toast: ToastItem) => void }) {
-  const [notesOpen, setNotesOpen] = useState(false);
   const [appVersion, setAppVersion] = useState<string>("0.1.0");
   const [extensionVersion, setExtensionVersion] = useState<string | null>(null);
 
@@ -20,8 +17,6 @@ export function AboutView({ onAddToast }: { onAddToast?: (toast: ToastItem) => v
 
   return (
     <div className="flex flex-col gap-7">
-      {notesOpen && <ReleaseNotesDialog onClose={() => setNotesOpen(false)} />}
-      {currentRelease && <button type="button" onClick={() => setNotesOpen(true)} className="focus-ring flex w-fit items-center gap-2 rounded-hw border border-edge px-3 py-2 text-[12px] text-ink hover:bg-recess"><BookOpen className="size-4" />What's new in this version</button>}
       <Section title="Software identity">
         <div className="flex flex-col gap-4 border border-edge bg-face p-5">
           <div className="flex flex-wrap items-center justify-between gap-4">

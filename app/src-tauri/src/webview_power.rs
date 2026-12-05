@@ -60,10 +60,12 @@ fn set_hidden(_window: &tauri::WebviewWindow, _hidden: bool) {}
 
 /// Call after hiding the window to the tray.
 pub fn hidden(window: &tauri::WebviewWindow) {
+    crate::queue_push::notify_visibility(false);
     set_hidden(window, true);
 }
 
 /// Call when the window is back in front of the user.
 pub fn shown(window: &tauri::WebviewWindow) {
+    crate::queue_push::notify_visibility(true);
     set_hidden(window, false);
 }

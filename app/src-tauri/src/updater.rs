@@ -1,16 +1,20 @@
 //! User-controlled updater for Zoltraak.
 //!
-//! Background work only checks for releases. Downloading and installation each
-//! require an explicit choice from the user.
+//! The saved update mode decides what happens in the background. `Notify` (the
+//! default) only checks, so downloading and installing each need the user.
+//! `Automatic` also downloads, and installs once the app is idle. `Off` makes
+//! no background requests at all.
 
+use crate::updater_auto;
 use crate::updater_cache::{self, CachedRelease};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
+use zoltraak_core::UpdateMode;
 
 pub const EVENT_UPDATE_AVAILABLE: &str = "update-available";
 pub const EVENT_UPDATE_PROGRESS: &str = "update-progress";
@@ -56,6 +60,79 @@ static PENDING_UPDATE: OnceLock<Mutex<Option<(Update, Vec<u8>)>>> = OnceLock::ne
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 
 const INSTALL_ON_NEXT_START_FILE: &str = "install-update-on-next-start";
+const LAST_CHECK_FILE: &str = "update-last-check";
+/// How often the worker re-reads the mode and looks for an idle moment.
+const TICK: Duration = Duration::from_secs(60);
+const CHECK_EVERY: Duration = Duration::from_secs(4 * 3600);
+
+static AVAILABLE: Mutex<Option<AvailableRelease>> = Mutex::new(None);
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AvailableRelease {
+    pub version: String,
+    pub body: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateStatus {
+    /// Unix milliseconds of the last check that reached the release feed.
+    pub last_checked: Option<u64>,
+    pub available: Option<AvailableRelease>,
+}
+
+fn last_check_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_data_dir().ok().map(|dir| dir.join(LAST_CHECK_FILE))
+}
+
+/// Remember the outcome of a check that got an answer.
+fn record_check(app: &AppHandle, found: Option<&Update>) {
+    if let Ok(mut available) = AVAILABLE.lock() {
+        *available = found.map(|update| AvailableRelease {
+            version: update.version.clone(),
+            body: update.body.clone(),
+        });
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    if let (Some(path), Ok(now)) = (last_check_path(app), now)
+        && let Err(e) = fs::write(path, now.as_millis().to_string())
+    {
+        tracing::debug!(error = %e, "could not record the update check time");
+    }
+}
+
+#[tauri::command]
+pub fn update_status(app: AppHandle) -> UpdateStatus {
+    UpdateStatus {
+        last_checked: last_check_path(&app)
+            .and_then(|path| fs::read_to_string(path).ok())
+            .and_then(|text| text.trim().parse().ok()),
+        available: AVAILABLE.lock().ok().and_then(|release| release.clone()),
+    }
+}
+
+fn update_mode(app: &AppHandle) -> UpdateMode {
+    app.try_state::<zoltraak_core::Supervisor>()
+        .map(|sup| sup.settings().update_mode)
+        .unwrap_or_default()
+}
+
+/// Version of the downloaded update waiting to be installed, if there is one.
+fn pending_version() -> Option<String> {
+    PENDING_UPDATE
+        .get_or_init(Default::default)
+        .lock()
+        .ok()?
+        .as_ref()
+        .map(|pending| pending.0.version.clone())
+}
+
+fn report_error(app: &AppHandle, version: &str, error: &str) {
+    let _ = app.emit(
+        EVENT_UPDATE_ERROR,
+        serde_json::json!({ "version": version, "error": error }),
+    );
+}
 
 struct DownloadGuard;
 
@@ -240,49 +317,67 @@ pub fn spawn_background_updater(app: AppHandle) {
         // Initial delay
         tokio::time::sleep(Duration::from_secs(6)).await;
 
+        let mut last_attempt: Option<Instant> = None;
+        // An install the user scheduled is honoured whatever the mode.
         if install_on_next_start_path(&app).is_ok_and(|path| path.exists()) {
+            last_attempt = Some(Instant::now());
             if let Err(e) = install_scheduled_update(&app).await {
                 tracing::warn!(error = %e, "Scheduled update installation failed");
-                let _ = app.emit(
-                    EVENT_UPDATE_ERROR,
-                    serde_json::json!({ "version": "", "error": e }),
-                );
+                report_error(&app, "", &e);
             }
-        } else if let Err(e) = check_and_notify(&app).await {
-            tracing::debug!(error = %e, "Background update check completed with notice");
         }
 
         loop {
-            // Check again every 4 hours. Checks never start a download.
-            tokio::time::sleep(Duration::from_secs(4 * 3600)).await;
-            if let Err(e) = check_and_notify(&app).await {
-                tracing::debug!(error = %e, "Background update check completed with notice");
+            let mode = update_mode(&app);
+            if mode != UpdateMode::Off && last_attempt.is_none_or(|at| at.elapsed() >= CHECK_EVERY) {
+                last_attempt = Some(Instant::now());
+                if let Err(e) = background_check(&app, mode).await {
+                    tracing::debug!(error = %e, "Background update check completed with notice");
+                }
             }
+            if mode == UpdateMode::Automatic
+                && pending_version().is_some_and(|version| !auto_attempted(&app, &version))
+                && updater_auto::is_idle(&app).await
+                // The mode may have changed while the jobs were being read.
+                && update_mode(&app) == UpdateMode::Automatic
+                && let Ok(_guard) = DownloadGuard::acquire()
+                && let Err(e) = install_automatically(&app)
+            {
+                tracing::warn!(error = %e, "Automatic update installation failed");
+                report_error(&app, "", &e);
+            }
+            tokio::time::sleep(TICK).await;
         }
     });
 }
 
-/// Check for a release and notify the frontend without downloading it.
-async fn check_and_notify(app: &AppHandle) -> Result<bool, String> {
+/// Check for a release; `Automatic` also downloads it, otherwise the frontend
+/// is only told about it.
+async fn background_check(app: &AppHandle, mode: UpdateMode) -> Result<(), String> {
     let _guard = DownloadGuard::acquire()?;
     if restore_cached_update(app).await? {
-        return Ok(false);
+        return Ok(());
     }
 
-    let updater = match app.updater() {
-        Ok(u) => u,
-        Err(e) => return Err(format!("Updater plugin unavailable: {e}")),
+    let updater = app
+        .updater()
+        .map_err(|e| format!("Updater plugin unavailable: {e}"))?;
+    let found = updater
+        .check()
+        .await
+        .map_err(|e| format!("Update check failed: {e}"))?;
+    record_check(app, found.as_ref());
+    let Some(update) = found else {
+        return Ok(());
     };
 
-    let update = match updater.check().await {
-        Ok(Some(u)) => u,
-        Ok(None) => return Ok(false),
-        Err(e) => return Err(format!("Update check failed: {e}")),
-    };
-
-    tracing::info!(version = %update.version, "New version found; waiting for download approval");
-    emit_available(app, &update);
-    Ok(true)
+    if mode == UpdateMode::Automatic {
+        download_checked_update(app, update).await?;
+    } else {
+        tracing::info!(version = %update.version, "New version found; waiting for download approval");
+        emit_available(app, &update);
+    }
+    Ok(())
 }
 
 async fn download_checked_update(app: &AppHandle, update: Update) -> Result<bool, String> {
@@ -455,6 +550,7 @@ pub async fn check_for_updates(app: tauri::AppHandle) -> Result<UpdateInfo, Stri
 
     match updater.check().await {
         Ok(Some(update)) => {
+            record_check(&app, Some(&update));
             let target_version = update.version.clone();
             let body = update.body.clone();
             let date = update.date.map(|d| d.to_string());
@@ -469,14 +565,17 @@ pub async fn check_for_updates(app: tauri::AppHandle) -> Result<UpdateInfo, Stri
                 error: None,
             })
         }
-        Ok(None) => Ok(UpdateInfo {
+        Ok(None) => {
+            record_check(&app, None);
+            Ok(UpdateInfo {
             available: false,
             current_version: current_ver,
             latest_version: None,
             body: None,
             date: None,
             error: None,
-        }),
+            })
+        }
         Err(e) => Ok(UpdateInfo {
             available: false,
             current_version: current_ver,
@@ -538,6 +637,34 @@ async fn install_scheduled_update(app: &AppHandle) -> Result<(), String> {
         return Err("Cached update does not match the approved version".into());
     }
     restore_cached_update(app).await?;
+    install_pending(app)
+}
+
+const AUTO_ATTEMPT_FILE: &str = "update-auto-attempt";
+
+fn auto_attempt_path(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map(|dir| dir.join(AUTO_ATTEMPT_FILE))
+        .map_err(|error| error.to_string())
+}
+
+fn auto_attempted(app: &AppHandle, version: &str) -> bool {
+    auto_attempt_path(app)
+        .and_then(|path| fs::read_to_string(path).map_err(|error| error.to_string()))
+        .is_ok_and(|attempted| attempted.trim() == version)
+}
+
+/// Each version is installed automatically at most once. The Windows installer
+/// closes the app before it can report failure, so the attempt is written down
+/// first; otherwise a failing installer would close the app again and again.
+fn install_automatically(app: &AppHandle) -> Result<(), String> {
+    let version = pending_version().ok_or("No downloaded update is ready to install")?;
+    let path = auto_attempt_path(app)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    fs::write(path, version).map_err(|error| error.to_string())?;
     install_pending(app)
 }
 

@@ -69,7 +69,7 @@ export function ReleaseNotesDialog({ autoOpen = false, onClose }: { autoOpen?: b
       </ul>
     </div>
     <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-edge bg-recess/40 px-5 py-4 sm:px-6">
-      <p className="text-[11px] text-ink-dim">Read these notes again in Settings / About.</p>
+      <p className="text-[11px] text-ink-dim">Read these notes again in Settings / Updates.</p>
       <Button onClick={dismiss}>Continue</Button>
     </footer>
   </dialog>;

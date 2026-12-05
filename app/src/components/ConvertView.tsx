@@ -101,6 +101,7 @@ function SettingsFields({ convert }: { convert: Converter }) {
         <ConversionToggle disabled={!support.loudnessTargets} checked={settings.normalizeTwoPass ?? false} onChange={(value) => set("normalizeTwoPass", value)} label="Measure loudness first" description="Analyze the selected audio, then normalize with measured values. Takes two passes; silence uses a single-pass fallback." />
         <ConversionToggle disabled={!support.mute} checked={settings.mute} onChange={(value) => set("mute", value)} label="Remove audio" description="Save the video without its soundtrack." />
         <ConversionToggle checked={settings.stripMetadata} onChange={(value) => set("stripMetadata", value)} label="Remove metadata" description="On: omit copied titles, artist names, albums, and comments. Off: keep fields supported by the output format." help="metadata" />
+        <ConversionToggle checked={settings.hardwareAcceleration ?? false} onChange={(value) => set("hardwareAcceleration", value)} label="Hardware acceleration (GPU)" description="Use NVENC, QSV, or AMF for H.264 encoding when available; falls back to libx264 if unavailable." />
       </div>
     </details>
   </>;

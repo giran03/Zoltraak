@@ -11,7 +11,8 @@ import { TheLine } from "./TheLine";
 import { TooltipGroup } from "./Tooltip";
 import { COLUMNS, type ColumnSpec, type ColumnId } from "../lib/columns";
 import { DEFAULT_VIEW, VIEW_KEY, groupDownloads, moveColumn, readDownloadView, sortDownloads, type AddResult, type DownloadFilter, type RecoveryKind } from "../lib/downloadUx";
-import { engine, type Container, type DownloadSnapshot, type MusicJob, type VideoJob } from "../lib/engine";
+import { engine, hasEngine, type Container, type DownloadSnapshot, type MusicJob, type VideoJob } from "../lib/engine";
+import { useSettings } from "../lib/useSettings";
 import { screenDroppedLinks } from "../lib/dropIntake";
 import { classifyLink } from "../lib/linkKind";
 import { extensionIsContainer, extensionOf, isMediaPath, isVideoPath } from "../lib/media";
@@ -151,7 +152,7 @@ export const DownloadsView = memo(function DownloadsView({
   status: "connecting" | "live" | "detached";
   error: string | null;
   onClearError: () => void;
-  onAdd: (urls: string[], directory?: string) => Promise<AddResult>;
+  onAdd: (urls: string[], directory?: string, opts?: { connections?: number; priority?: number }) => Promise<AddResult>;
   actions: QueueActions;
   deleteFilesOnRemove?: boolean;
   destination: string | null;
@@ -200,7 +201,36 @@ export const DownloadsView = memo(function DownloadsView({
 
   const searchRef = useRef<HTMLInputElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const { settings: engineSettings, save: saveEngineSettings } = useSettings();
+  const [speedHistory, setSpeedHistory] = useState<number[]>([]);
+
   const listRef = useRef<HTMLDivElement>(null);
+  const [scrollWindow, setScrollWindow] = useState({ top: 0, height: 640 });
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    let raf = 0;
+    const sync = () => {
+      raf = 0;
+      setScrollWindow((prev) =>
+        prev.top === el.scrollTop && prev.height === el.clientHeight
+          ? prev
+          : { top: el.scrollTop, height: el.clientHeight || 640 },
+      );
+    };
+    const onScroll = () => {
+      if (!raf) raf = requestAnimationFrame(sync);
+    };
+    sync();
+    el.addEventListener("scroll", onScroll, { passive: true });
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(sync) : null;
+    ro?.observe(el);
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      ro?.disconnect();
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, []);
   const anchorRef = useRef<string | null>(null);
   const dragDepth = useRef(0);
 
@@ -212,6 +242,22 @@ export const DownloadsView = memo(function DownloadsView({
     () => mergeItems(items, videoJobs, musicJobs).filter((item) => !pendingRemoval.has(item.id)),
     [items, videoJobs, musicJobs, pendingRemoval],
   );
+  const totalRateBps = useMemo(
+    () => allItems.reduce((sum, item) => sum + (item.state === "downloading" ? item.bytesPerSecond : 0), 0),
+    [allItems],
+  );
+  const anyDownloading = useMemo(
+    () => allItems.some((item) => item.state === "downloading"),
+    [allItems],
+  );
+  useEffect(() => {
+    if (!active || !anyDownloading) return;
+    setSpeedHistory((prev) => [...prev.slice(-59), totalRateBps]);
+    const timer = setInterval(() => {
+      setSpeedHistory((prev) => [...prev.slice(-59), totalRateBps]);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [active, anyDownloading, totalRateBps]);
 
   const fileStatuses = useFileStatuses(allItems);
 
@@ -898,6 +944,31 @@ export const DownloadsView = memo(function DownloadsView({
           <div className="flex items-center gap-1.5"><span>Rows</span>
             <SelectInput size="sm" ariaLabel="Download row density" value={view.density} onChange={density => setView(prev => ({ ...prev, density }))} options={[{ value: "compact", label: "Compact" }, { value: "comfortable", label: "Comfortable" }]} />
           </div>
+          {hasEngine() && (
+            <div className="flex items-center gap-1.5">
+              <span>Cap</span>
+              <SelectInput
+                size="sm"
+                ariaLabel="Bandwidth limit"
+                value={String(engineSettings?.bandwidthLimitBytesPerSec ?? 0)}
+                onChange={(val) => {
+                  if (!engineSettings) return;
+                  const n = Number(val);
+                  void saveEngineSettings({ ...engineSettings, bandwidthLimitBytesPerSec: n > 0 ? n : null });
+                }}
+                options={[
+                  { value: "0", label: "Unlimited" },
+                  { value: String(10 * 1024 * 1024), label: "10 MB/s" },
+                  { value: String(5 * 1024 * 1024), label: "5 MB/s" },
+                  { value: String(2 * 1024 * 1024), label: "2 MB/s" },
+                  { value: String(1024 * 1024), label: "1 MB/s" },
+                ]}
+              />
+            </div>
+          )}
+          {speedHistory.length > 1 && anyDownloading && (
+            <SpeedSparkline samples={speedHistory} />
+          )}
           <div className="ml-auto flex min-w-0 items-start gap-2">
           {cleanable.length > 0 && (reviewing ? (
             <>
@@ -987,32 +1058,45 @@ export const DownloadsView = memo(function DownloadsView({
                   </button>
                 </h3>}
                 <div id={`download-group-${encodeURIComponent(group.key)}`} hidden={collapsedGroups.has(group.key)}>
-              {!collapsedGroups.has(group.key) && group.items.map((item) => (
-                <DownloadRow
-                  key={item.id}
-                  item={item}
-                  fileStatus={fileStatuses[item.id]?.status}
-                  selected={selected.has(item.id)}
-                  expanded={expanded === item.id}
-                  dimmed={expanded !== null && expanded !== item.id}
-                  onSelect={handleSelect}
-                  onExpand={handleExpand}
-                  onToggle={actions.toggle}
-                  onRemove={handleRemove}
-                  onRemoveEntry={handleRemoveEntry}
-                  onRetry={actions.resume}
-                  onRecover={actions.recover}
-                  columns={visibleColumns}
-                  density={view.density}
-                  deleteFilesOnRemove={deleteFilesOnRemove}
-                  onReveal={actions.reveal}
-                  onOpen={actions.open}
-                  onSendToDiscord={actions.sendToDiscord}
-                  detailActions={expanded === item.id ? rowMenuItems(item) : undefined}
-                  onDragOut={actions.dragOut}
-                  onContextMenu={handleContextMenu}
-                />
-              ))}
+              {!collapsedGroups.has(group.key) && (() => {
+                const rowHeight = view.density === "compact" ? 48 : 60;
+                const virtualize = view.groupBy === "none" && group.items.length > 60 && expanded === null;
+                const start = virtualize ? Math.max(0, Math.floor(scrollWindow.top / rowHeight) - 8) : 0;
+                const end = virtualize
+                  ? Math.min(group.items.length, Math.ceil((scrollWindow.top + scrollWindow.height) / rowHeight) + 8)
+                  : group.items.length;
+                const slice = virtualize ? group.items.slice(start, end) : group.items;
+                return (
+                  <div style={virtualize ? { paddingTop: start * rowHeight, paddingBottom: (group.items.length - end) * rowHeight } : undefined}>
+                    {slice.map((item) => (
+                      <DownloadRow
+                        key={item.id}
+                        item={item}
+                        fileStatus={fileStatuses[item.id]?.status}
+                        selected={selected.has(item.id)}
+                        expanded={expanded === item.id}
+                        dimmed={expanded !== null && expanded !== item.id}
+                        onSelect={handleSelect}
+                        onExpand={handleExpand}
+                        onToggle={actions.toggle}
+                        onRemove={handleRemove}
+                        onRemoveEntry={handleRemoveEntry}
+                        onRetry={actions.resume}
+                        onRecover={actions.recover}
+                        columns={visibleColumns}
+                        density={view.density}
+                        deleteFilesOnRemove={deleteFilesOnRemove}
+                        onReveal={actions.reveal}
+                        onOpen={actions.open}
+                        onSendToDiscord={actions.sendToDiscord}
+                        detailActions={expanded === item.id ? rowMenuItems(item) : undefined}
+                        onDragOut={actions.dragOut}
+                        onContextMenu={handleContextMenu}
+                      />
+                    ))}
+                  </div>
+                );
+              })()}
                 </div>
               </section>)
             )}
@@ -1070,6 +1154,30 @@ export const DownloadsView = memo(function DownloadsView({
  * which is a line for a landing page, not for the one moment a user is looking
  * for an instruction.
  */
+function SpeedSparkline({ samples }: { samples: number[] }) {
+  const max = Math.max(1, ...samples);
+  const w = 72;
+  const h = 18;
+  const points = samples
+    .map((v, i) => {
+      const x = samples.length === 1 ? w : (i / (samples.length - 1)) * w;
+      const y = h - (v / max) * (h - 2) - 1;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(" ");
+  return (
+    <svg
+      width={w}
+      height={h}
+      viewBox={`0 0 ${w} ${h}`}
+      aria-label="60-second throughput sparkline"
+      className="shrink-0 rounded-hw border border-edge bg-recess px-1 py-0.5 text-route"
+    >
+      <polyline fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" points={points} />
+    </svg>
+  );
+}
+
 function EmptyRegister({ detached }: { detached: boolean }) {
   return (
     <div className="flex h-full flex-col items-center justify-center gap-3 px-6 py-16 text-center">

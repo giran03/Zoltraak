@@ -5,7 +5,7 @@ import { PanelHeader, type Section } from "./components/PanelHeader";
 import type { SettingsTab } from "./components/SettingsShell";
 import { ToastContainer } from "./components/Toast";
 import { VisitedPanel } from "./components/VisitedPanel";
-import { engine, hasEngine, onAppNavigate, onDownloadPrefill, onImagePrefill, onMusicPrefill, onUpdateAvailable, onUpdateReady, onVideoPrefill, type Container } from "./lib/engine";
+import { engine, hasEngine, onAppNavigate, onDownloadPrefill, onImagePrefill, onMusicPrefill, onUpdateAvailable, onUpdateError, onUpdateReady, onVideoPrefill, onZipExtracted, type Container } from "./lib/engine";
 import { mergeItems, musicJobToSnapshot, videoJobToSnapshot, type QueueItem } from "./lib/snapshots";
 import { useQueue } from "./lib/useQueue";
 import { useSettings } from "./lib/useSettings";
@@ -171,13 +171,38 @@ export default function App() {
 
     const unlistenAvailable = onUpdateAvailable(({ version }) => showUpdateAvailable(version));
     const unlistenReady = onUpdateReady(({ version }) => showUpdateReady(version));
+    // Background failures (automatic download or install) have no caller to report them.
+    const unlistenError = onUpdateError(({ error }) => showError("update-download-error", "Update failed", error));
     void engine.updateProgress().then((progress) => {
       if (progress?.phase === "ready") showUpdateReady(progress.version);
     });
     return () => {
       unlistenAvailable();
       unlistenReady();
+      unlistenError();
     };
+  }, [toasts.add]);
+
+  useEffect(() => {
+    if (!hasEngine()) return;
+    void engine.proxyStartupWarning().then((reason) => {
+      if (!reason) return;
+      toasts.add({
+        id: "proxy-warning",
+        type: "error",
+        title: "Proxy not applied: connecting directly",
+        message: `${reason}. Fix it in Settings, then restart Zoltraak.`,
+        durationMs: 60000,
+      });
+    }).catch(() => {});
+    return onZipExtracted((report) => {
+      toasts.add({
+        id: `zip-${Date.now()}`,
+        type: report.ok ? "success" : "error",
+        title: report.title,
+        message: report.message,
+      });
+    });
   }, [toasts.add]);
 
   // A video job, a music job and a queued download are different subsystems
@@ -349,7 +374,7 @@ export default function App() {
       music.pause, music.resume, softRemove.remove, toasts.add, remux.refresh, remux.addPaths, remux.defaultDirectory, recoverDownload],
   );
 
-  const addUrls = useCallback(async (urls: string[], directory?: string) => {
+  const addUrls = useCallback(async (urls: string[], directory?: string, opts?: { connections?: number; priority?: number }) => {
     queue.clearError();
     // One pasted or dropped link that belongs on another tab is offered there
     // first; declining downloads it as a regular file.
@@ -364,8 +389,8 @@ export default function App() {
       return { added: urls, failed: [] };
     }
     const capturedUrl = parseUrls(downloadPrefill?.url ?? "")[0];
-    const result = await addLinks(urls, url => engine.add(url, directory, undefined, undefined,
-      capturedUrl === url && urls.length === 1 ? downloadPrefill?.headers : undefined));
+    const result = await addLinks(urls, url => engine.add(url, directory, opts?.connections, undefined,
+      capturedUrl === url && urls.length === 1 ? downloadPrefill?.headers : undefined, undefined, opts?.priority));
     await queue.refresh();
     if (result.failed.length) toasts.add({ id: `add-failed-${Date.now()}`, type: "error",
       title: `${result.failed.length} ${result.failed.length === 1 ? "link was" : "links were"} not added`,
@@ -421,6 +446,32 @@ export default function App() {
       cancelled = true;
     };
   }, [engineSettings?.defaultDirectory]);
+
+  useEffect(() => {
+    if (!engineSettings?.watchClipboard || !hasEngine()) return;
+    let lastSeen = "";
+    const onFocus = () => {
+      if (!navigator.clipboard?.readText) return;
+      void navigator.clipboard.readText().then((text) => {
+        const trimmed = text.trim();
+        if (!trimmed || trimmed === lastSeen || !/^https?:\/\/\S+$/i.test(trimmed)) return;
+        lastSeen = trimmed;
+        toasts.add({
+          id: `clip-${Date.now()}`,
+          type: "info",
+          title: "Link in clipboard",
+          message: trimmed.length > 72 ? `${trimmed.slice(0, 69)}…` : trimmed,
+          durationMs: 8000,
+          action: {
+            label: "Download",
+            onClick: () => { void addUrls([trimmed]); },
+          },
+        });
+      }).catch(() => {});
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [engineSettings?.watchClipboard, addUrls, toasts.add]);
 
   // "Send to Zoltraak" (download / link) from the extension: focus the entry
   // with the URL filled in.
@@ -602,23 +653,35 @@ export default function App() {
           <ConvertView convert={remux} onAddToast={toasts.add} />
         </VisitedPanel>
 
-        <VisitedPanel active={section === "Discord"} className="min-h-0 flex-1 overflow-y-auto">
-          <DiscordSettings active={section === "Discord"} addToast={toasts.add} />
-        </VisitedPanel>
+        {section === "Discord" && (
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <Suspense fallback={null}>
+              <DiscordSettings active={true} addToast={toasts.add} />
+            </Suspense>
+          </div>
+        )}
 
-        <VisitedPanel active={section === "Rules"} className="min-h-0 flex-1 overflow-y-auto">
-          <CategoriesView />
-        </VisitedPanel>
+        {section === "Rules" && (
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <Suspense fallback={null}>
+              <CategoriesView />
+            </Suspense>
+          </div>
+        )}
 
-        <VisitedPanel active={section === "Settings"} className="min-h-0 flex-1 overflow-y-auto">
-          <SettingsShell
-            tab={settingsTab}
-            onTabChange={setSettingsTab}
-            onOpenExtension={() => setExtensionGuideOpen(true)}
-            extensionUpdates={extensionUpdates}
-            onAddToast={toasts.add}
-          />
-        </VisitedPanel>
+        {section === "Settings" && (
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <Suspense fallback={null}>
+              <SettingsShell
+                tab={settingsTab}
+                onTabChange={setSettingsTab}
+                onOpenExtension={() => setExtensionGuideOpen(true)}
+                extensionUpdates={extensionUpdates}
+                onAddToast={toasts.add}
+              />
+            </Suspense>
+          </div>
+        )}
       </main>
       </div>
 

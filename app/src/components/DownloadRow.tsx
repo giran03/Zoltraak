@@ -16,7 +16,7 @@ import {
 import { formatBytes, formatDate, formatEta, formatRate, formatRelativeDate } from "../lib/format";
 import { occupancyOf } from "../lib/occupancy";
 import type { QueueItem } from "../lib/snapshots";
-import { engine, hasEngine, type OutputStatus } from "../lib/engine";
+import { engine, hasEngine, type ChecksumResult, type OutputStatus } from "../lib/engine";
 import { useAppearance } from "../lib/useAppearance";
 import { flashFileOpen } from "../lib/fileOpenFeedback";
 import { useShortcuts } from "../lib/useShortcuts";
@@ -406,9 +406,136 @@ export function DownloadDetails({ item, dateFormat, speedUnit, onRemoveEntry }: 
           </Field>
         )}
       </dl>
+      {item.state === "downloading" && item.segments && item.segments.length > 1 && (
+        <div className="mt-3" aria-label="Segment progress">
+          <div className="mb-1 flex items-center justify-between text-[11px] text-ink-dim">
+            <span>Segments ({item.segments.length})</span>
+            <span className="font-mono">{item.connections} active</span>
+          </div>
+          <div className="flex h-1.5 w-full gap-0.5 overflow-hidden rounded-hw bg-recess">
+            {item.segments.map((seg, i) => {
+              const span = Math.max(1, seg.end - seg.start);
+              const pct = Math.min(100, Math.round((seg.downloaded / span) * 100));
+              return (
+                <div key={i} className="relative h-full flex-1 bg-edge/60" title={`Segment ${i + 1}: ${pct}%`}>
+                  <div className="h-full bg-route transition-[width] duration-150" style={{ width: `${pct}%` }} />
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+      {(item.state === "paused" || item.state === "failed") && !item.isVideo && !item.isMusic && hasEngine() && (
+        <UpdateUrlControl id={item.id} currentUrl={item.url} />
+      )}
+      {item.state === "finished" && hasEngine() && (
+        <ChecksumControl item={item} />
+      )}
       {item.state === "finished" && <FileAvailability id={item.id} onRemoveEntry={onRemoveEntry} />}
       </div>
       </div>
+    </div>
+  );
+}
+
+function UpdateUrlControl({ id, currentUrl }: { id: string; currentUrl: string }) {
+  const [open, setOpen] = useState(false);
+  const [url, setUrl] = useState(currentUrl);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState("");
+  if (!open) {
+    return (
+      <div className="mt-2">
+        <button
+          type="button"
+          onClick={() => { setUrl(currentUrl); setOpen(true); }}
+          className="focus-ring rounded-hw border border-edge-strong px-2 py-0.5 text-[11px] text-ink-dim hover:bg-face hover:text-ink"
+        >
+          Update link & resume
+        </button>
+      </div>
+    );
+  }
+  return (
+    <form
+      className="mt-2 flex flex-wrap items-center gap-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (busy || !url.trim()) return;
+        setBusy(true);
+        setMsg("");
+        void engine.updateDownloadUrl(id, url.trim())
+          .then(() => { setOpen(false); })
+          .catch((err) => setMsg(err instanceof Error ? err.message : String(err)))
+          .finally(() => setBusy(false));
+      }}
+    >
+      <input
+        type="url"
+        value={url}
+        onChange={(e) => setUrl(e.target.value)}
+        placeholder="Paste refreshed URL…"
+        className="recess focus-ring min-w-[220px] flex-1 rounded-hw px-2 py-1 font-mono text-[11px] text-ink outline-none"
+      />
+      <button type="submit" disabled={busy} className="focus-ring rounded-hw border border-route bg-route px-2.5 py-1 text-[11px] text-on-signal disabled:opacity-50">
+        {busy ? "Updating…" : "Resume with link"}
+      </button>
+      <button type="button" onClick={() => setOpen(false)} className="focus-ring rounded-hw px-2 py-1 text-[11px] text-ink-dim hover:text-ink">
+        Cancel
+      </button>
+      {msg && <span className="w-full text-[11px] text-danger">{msg}</span>}
+    </form>
+  );
+}
+
+function ChecksumControl({ item }: { item: QueueItem }) {
+  const [algo, setAlgo] = useState<"sha256" | "sha1">("sha256");
+  const [expected, setExpected] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<ChecksumResult | null>(null);
+  const [error, setError] = useState("");
+  const filePath = item.path || (item.directory && item.filename ? `${item.directory}/${item.filename}` : "");
+  if (!filePath) return null;
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
+      <select
+        aria-label="Checksum algorithm"
+        value={algo}
+        onChange={(e) => setAlgo(e.target.value as "sha256" | "sha1")}
+        className="recess focus-ring rounded-hw px-1.5 py-0.5 font-mono text-[11px] text-ink"
+      >
+        <option value="sha256">SHA-256</option>
+        <option value="sha1">SHA-1</option>
+      </select>
+      <input
+        type="text"
+        value={expected}
+        onChange={(e) => setExpected(e.target.value)}
+        placeholder="Expected hash (optional)"
+        className="recess focus-ring min-w-[180px] flex-1 rounded-hw px-2 py-0.5 font-mono text-[11px] text-ink outline-none"
+      />
+      <button
+        type="button"
+        disabled={busy}
+        onClick={() => {
+          setBusy(true);
+          setError("");
+          void engine.verifyFileChecksum(filePath, algo, expected.trim() || undefined)
+            .then(setResult)
+            .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+            .finally(() => setBusy(false));
+        }}
+        className="focus-ring rounded-hw border border-edge-strong px-2 py-0.5 text-ink-dim hover:bg-face hover:text-ink disabled:opacity-50"
+      >
+        {busy ? "Hashing…" : "Verify checksum"}
+      </button>
+      {result && (
+        <span data-selectable className={`w-full break-all font-mono ${result.matched === true ? "text-clear" : result.matched === false ? "text-danger" : "text-ink-dim"}`}>
+          {result.matched === true ? "✓ Match: " : result.matched === false ? "✗ Mismatch: " : `${result.algorithm.toUpperCase()}: `}
+          {result.actual}
+        </span>
+      )}
+      {error && <span className="w-full text-danger">{error}</span>}
     </div>
   );
 }

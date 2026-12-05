@@ -111,7 +111,7 @@ pub fn run_probe() {
                 tauri::WebviewUrl::App("window-probe.html".into()),
             )
             .title("Zoltraak — Window Probe")
-            .inner_size(1450.0, 840.0)
+            .inner_size(1550.0, 840.0)
             .general_autofill_enabled(false)
             .data_directory(
                 std::env::temp_dir().join(format!("zoltraak-window-probe-{}", std::process::id())),

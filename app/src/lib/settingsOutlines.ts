@@ -1,4 +1,4 @@
-export const SETTINGS_TABS = ["General", "Appearance", "Timetable", "Extension", "About"] as const;
+export const SETTINGS_TABS = ["General", "Appearance", "Timetable", "Extension", "Updates", "About"] as const;
 export type SettingsTab = (typeof SETTINGS_TABS)[number];
 
 export interface OutlineItem {
@@ -13,7 +13,6 @@ export const TAB_OUTLINES: Record<SettingsTab, OutlineItem[]> = {
     { id: "section-behaviour", label: "System Behaviour" },
     { id: "section-display-motion-hardware-acceleration", label: "Display & Motion" },
     { id: "section-media-processing-codecs-ffmpeg", label: "FFmpeg Media Tools" },
-    { id: "section-application-updates", label: "Application Updates" },
     { id: "section-handbook-documentation", label: "Handbook & Docs" },
     { id: "section-factory-reset", label: "Factory Reset" },
   ],
@@ -39,6 +38,12 @@ export const TAB_OUTLINES: Record<SettingsTab, OutlineItem[]> = {
     { id: "section-cookie-source", label: "Cookie Vault Source" },
     { id: "section-browser-integration", label: "Browser Integration" },
   ],
+  Updates: [
+    { id: "section-application-updates", label: "Application Updates" },
+    { id: "section-update-behavior", label: "Update Behavior" },
+    { id: "section-browser-extension-updates", label: "Browser Extension Updates" },
+    { id: "section-changelog", label: "Changelog" },
+  ],
   About: [
     { id: "section-software-identity", label: "Software Identity" },
     { id: "section-developer", label: "Developer" },
@@ -47,3 +52,22 @@ export const TAB_OUTLINES: Record<SettingsTab, OutlineItem[]> = {
     { id: "section-licensing-attributions", label: "Licensing & Attributions" },
   ],
 };
+
+/** Discord delivery is one page; a bot adds sections a webhook does not have. */
+export function discordOutline(isBot: boolean): OutlineItem[] {
+  return [
+    { id: "section-setup-guide-developer-portal", label: "Setup Guide" },
+    { id: "section-connection", label: "Connection" },
+    ...(isBot ? [
+      { id: "section-bot", label: "Bot Target" },
+      { id: "section-bot-profile", label: "Bot Profile" },
+      { id: "section-application-details", label: "Application Details" },
+      { id: "section-server-profile", label: "Server Profile" },
+      { id: "section-connection-diagnostics", label: "Diagnostics" },
+    ] : []),
+    { id: "section-upload-budget", label: "Upload Budget" },
+    { id: "section-sender-and-mentions", label: "Sender & Mentions" },
+    { id: "section-delivery", label: "Delivery" },
+    { id: "section-activity", label: "Activity" },
+  ];
+}

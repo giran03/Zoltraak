@@ -139,10 +139,10 @@ async fn head_rejection_still_detects_range_support() {
 /// The M0 exit criterion: interrupt mid-flight, resume, get the same bytes.
 #[tokio::test]
 async fn cancelled_download_resumes_to_identical_bytes() {
-    let data = payload(4_000_000);
+    let data = payload(8_000_000);
     let mut config = Config::new(data.clone());
     // Slow the origin so cancellation lands mid-download rather than after it.
-    config.piece_delay = Duration::from_millis(4);
+    config.piece_delay = Duration::from_millis(25);
     config.piece_size = 32 * 1024;
     let server = TestServer::start(config).await;
     let dir = tempfile::tempdir().unwrap();
@@ -348,7 +348,7 @@ async fn progress_reaches_the_full_size() {
         .await
         .unwrap();
 
-    let final_progress = *rx.borrow();
+    let final_progress = rx.borrow().clone();
     assert_eq!(final_progress.downloaded_bytes, data.len() as u64);
     assert_eq!(final_progress.total_bytes, Some(data.len() as u64));
     assert_eq!(final_progress.fraction(), Some(1.0));

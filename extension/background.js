@@ -1070,6 +1070,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message?.type === "zoltraak-set-state") {
     setDownloadState(message.id, message.action)
+      .finally(invalidateSessionSnapshot)
       .then((res) => sendResponse(res))
       .catch(() => sendResponse({ ok: false }));
     return true;
@@ -1903,6 +1904,7 @@ async function addSessionEntry(id, kind) {
   const { [SESSION_KEY]: entries = [] } = await chrome.storage.local.get(SESSION_KEY);
   const next = [{ id, kind, addedAt: Date.now() }, ...entries.filter((e) => e.id !== id)].slice(0, SESSION_LIMIT);
   await chrome.storage.local.set({ [SESSION_KEY]: next });
+  invalidateSessionSnapshot();
 }
 
 async function removeSessionEntry(id) {
@@ -1913,6 +1915,7 @@ async function removeSessionEntry(id) {
     [SESSION_KEY]: entries.filter((e) => e.id !== id),
     [DISMISSED_KEY]: Array.from(new Set([...dismissed, id])),
   });
+  invalidateSessionSnapshot();
 }
 
 async function clearFinishedSessionEntries(ids) {
@@ -1928,6 +1931,7 @@ async function clearFinishedSessionEntries(ids) {
     [SESSION_KEY]: nextEntries,
     [DISMISSED_KEY]: nextDismissed,
   });
+  invalidateSessionSnapshot();
 }
 
 /**
@@ -1935,7 +1939,40 @@ async function clearFinishedSessionEntries(ids) {
  * the engine no longer knows about (removed elsewhere, e.g. the desktop app)
  * is dropped from storage rather than shown as a ghost row.
  */
+let sessionSnapshotCache = { at: 0, value: null };
+let sessionSnapshotInflight = null;
+let sessionSnapshotGeneration = 0;
+
+/** Drop the cached snapshot after anything that changes what it should show. */
+function invalidateSessionSnapshot() {
+  sessionSnapshotGeneration += 1;
+  sessionSnapshotCache = { at: 0, value: null };
+  sessionSnapshotInflight = null;
+}
+
 async function getSessionSnapshot() {
+  const now = Date.now();
+  if (sessionSnapshotCache.value && now - sessionSnapshotCache.at < 5000) {
+    return sessionSnapshotCache.value;
+  }
+  if (sessionSnapshotInflight) return sessionSnapshotInflight;
+  const generation = sessionSnapshotGeneration;
+  const request = getSessionSnapshotUncached()
+    .then((value) => {
+      // "App closed" and "not paired" are never cached, so recovery shows at once.
+      if (value.paired && generation === sessionSnapshotGeneration) {
+        sessionSnapshotCache = { at: Date.now(), value };
+      }
+      return value;
+    })
+    .finally(() => {
+      if (sessionSnapshotInflight === request) sessionSnapshotInflight = null;
+    });
+  sessionSnapshotInflight = request;
+  return request;
+}
+
+async function getSessionSnapshotUncached() {
   const up = await health();
   if (!up) {
     return { ok: true, items: [], paired: false };

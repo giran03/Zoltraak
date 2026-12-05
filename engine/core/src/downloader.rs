@@ -64,11 +64,11 @@ impl Default for Options {
         Self {
             connections: None,
             retry: RetryPolicy::default(),
-            min_steal_bytes: 1024 * 1024,
+            min_steal_bytes: 256 * 1024,
             persist_every: Duration::from_millis(500),
-            scaler_interval: Duration::from_secs(2),
+            scaler_interval: Duration::from_millis(750),
             stall_timeout: Duration::from_secs(15),
-            slow_connection_grace: Duration::from_secs(20),
+            slow_connection_grace: Duration::from_secs(10),
         }
     }
 }
@@ -101,9 +101,51 @@ pub fn client_builder() -> reqwest::ClientBuilder {
         // Redirects are normal for download links (CDN hops, signed URLs).
         .redirect(reqwest::redirect::Policy::limited(10))
         .http1_only()
+        .pool_max_idle_per_host(32)
         .connect_timeout(CONNECT_TIMEOUT)
         .tcp_keepalive(TCP_KEEPALIVE)
         .tcp_nodelay(true)
+}
+
+/// HTTP client for metadata, API, and page-analysis requests (allows HTTP/2
+/// multiplexing and keeps idle connections warm).
+pub fn api_client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .pool_max_idle_per_host(16)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .tcp_keepalive(TCP_KEEPALIVE)
+        .tcp_nodelay(true)
+}
+
+/// Apply validated HTTP/HTTPS/SOCKS5 proxy settings to a `reqwest::ClientBuilder`.
+pub fn apply_proxy(
+    builder: reqwest::ClientBuilder,
+    proxy: &crate::settings::ProxySettings,
+) -> Result<reqwest::ClientBuilder> {
+    if !proxy.enabled {
+        return Ok(builder);
+    }
+    let raw = proxy.url.trim();
+    if raw.is_empty() {
+        return Err(Error::InvalidInput("Proxy URL cannot be empty when enabled".into()));
+    }
+    let parsed = reqwest::Url::parse(raw)
+        .map_err(|_| Error::InvalidInput("Proxy URL is invalid".into()))?;
+    if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
+        return Err(Error::InvalidInput(
+            "Proxy URL must start with http://, https://, socks5://, or socks5h://".into(),
+        ));
+    }
+    let mut px = reqwest::Proxy::all(raw)
+        .map_err(|e| Error::InvalidInput(format!("Invalid proxy configuration: {e}")))?;
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(Error::InvalidInput("Proxy URL needs a host, such as 127.0.0.1:1080".into()));
+    }
+    if !proxy.bypass_hosts.is_empty() {
+        px = px.no_proxy(reqwest::NoProxy::from_string(&proxy.bypass_hosts.join(",")));
+    }
+    Ok(builder.proxy(px))
 }
 
 #[derive(Debug, Clone)]
@@ -148,8 +190,19 @@ pub enum Outcome {
 /// frequency, and the final snapshot is always sent when the transfer ends.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 
+/// Buffered write threshold per worker (256 KiB): batches ~16-32 TCP reads
+/// into one blocking-pool `WriteFile` syscall without inflating RAM.
+const WRITE_BUFFER_BYTES: usize = 256 * 1024;
+/// How long a learned per-host connection cap is remembered.
+const HOST_CAP_TTL: Duration = Duration::from_secs(10 * 60);
+
 struct Shared {
     chunks: Vec<Chunk>,
+    total_downloaded: u64,
+    /// Bytes received off the wire (including buffered-but-unflushed bytes).
+    /// Used by `recover` to tell a live network from a dead one without
+    /// waiting for a 256 KiB disk flush.
+    total_received: u64,
     pending_slots: Vec<usize>,
     meter: SpeedMeter,
     last_persist: Instant,
@@ -171,7 +224,7 @@ struct Shared {
 
 impl Shared {
     fn downloaded(&self) -> u64 {
-        self.chunks.iter().map(|c| c.downloaded).sum()
+        self.total_downloaded
     }
 
     /// Median speed of every judged connection except `worker`, when there are
@@ -197,18 +250,13 @@ pub struct Downloader {
     /// Shared across every worker of every concurrent download this instance
     /// runs, so it is a genuine process-wide cap rather than per-download —
     /// matching what a "bandwidth limit" setting means to a user.
-    ///
-    /// An async mutex, held across the throttling sleep itself rather than
-    /// released before it. Concurrent workers computing a delay independently
-    /// and then sleeping in parallel would let their waits overlap instead of
-    /// compound, letting N connections add up to N times the configured cap.
-    /// Holding the lock through the sleep serializes consumption, so the next
-    /// waiter's own delay is computed against real elapsed time.
     limiter: SharedRateLimit,
     /// Mirrors whether [`Self::limiter`] has a cap, so unthrottled transfers —
     /// the common case — skip the shared lock entirely instead of serializing
     /// every received buffer of every connection through it.
     limited: Arc<AtomicBool>,
+    /// Learned per-host connection caps (from 429/503 refusals), with expiry.
+    host_caps: Arc<Mutex<HashMap<String, (u8, Instant)>>>,
 }
 
 /// Progress channel seeded with an empty snapshot for `id`.
@@ -220,6 +268,7 @@ pub fn progress_channel(id: DownloadId) -> (watch::Sender<Progress>, watch::Rece
         bytes_per_second: 0,
         state: DownloadState::Waiting,
         active_connections: 0,
+        segments: None,
     })
 }
 
@@ -233,6 +282,7 @@ impl Downloader {
                 Instant::now(),
             ))),
             limited: Arc::new(AtomicBool::new(false)),
+            host_caps: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -273,9 +323,28 @@ impl Downloader {
             .await
     }
 
+    /// Download, then tag a completed file as having come from the internet.
+    pub(crate) async fn download_with_resolved_path<F, Fut>(
+        &self,
+        request: &Request,
+        cancel: CancellationToken,
+        progress: &watch::Sender<Progress>,
+        on_path: F,
+    ) -> Result<Outcome>
+    where
+        F: FnOnce(PathBuf) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let outcome = self.transfer(request, cancel, progress, on_path).await?;
+        if let Outcome::Completed { path, .. } = &outcome {
+            crate::motw::mark_from_internet(path);
+        }
+        Ok(outcome)
+    }
+
     /// Persist the actual filename before opening the output, so removal and
     /// retries can find it even when Content-Disposition changes the name.
-    pub(crate) async fn download_with_resolved_path<F, Fut>(
+    async fn transfer<F, Fut>(
         &self,
         request: &Request,
         cancel: CancellationToken,
@@ -326,13 +395,16 @@ impl Downloader {
         let total = caps
             .content_length
             .expect("supports_segmentation() guarantees a length");
-        let connections = self
+        let base_connections = self
             .options
             .connections
             .unwrap_or_else(|| default_connections(Some(total)))
             .max(1);
+        let connections = self.apply_host_cap(&request.url, base_connections);
 
-        let (chunks, resumed) = self.prepare(request, &path, total, &caps, connections)?;
+        let (chunks, resumed) = self
+            .prepare(request, &path, total, &caps, connections)
+            .await?;
 
         if chunks.iter().all(Chunk::is_complete) {
             // The sidecar says everything already landed; nothing to do.
@@ -349,6 +421,7 @@ impl Downloader {
             "starting segmented download"
         );
 
+        let total_downloaded = chunks.iter().map(|c| c.downloaded).sum();
         let active_workers = Arc::new(AtomicU8::new(0));
         let shared = Arc::new(Mutex::new(Shared {
             pending_slots: chunks
@@ -357,9 +430,11 @@ impl Downloader {
                 .filter_map(|(slot, c)| (!c.is_complete()).then_some(slot))
                 .collect(),
             chunks,
+            total_downloaded,
+            total_received: total_downloaded,
             meter: SpeedMeter::default(),
             last_persist: Instant::now(),
-            last_emit: Instant::now(),
+            last_emit: Instant::now() - PROGRESS_INTERVAL,
             active_workers: Arc::clone(&active_workers),
             worker_rates: HashMap::new(),
             connection_cap: connections,
@@ -408,9 +483,23 @@ impl Downloader {
         Ok(request.directory.join(name))
     }
 
+    fn apply_host_cap(&self, url: &str, connections: u8) -> u8 {
+        let Some(host) = host_key(url) else {
+            return connections;
+        };
+        let mut caps = self.host_caps.lock().expect("host_caps mutex poisoned");
+        if let Some(&(cap, recorded_at)) = caps.get(&host) {
+            if recorded_at.elapsed() < HOST_CAP_TTL {
+                return connections.min(cap).max(1);
+            }
+            caps.remove(&host);
+        }
+        connections
+    }
+
     /// Decide between resuming and starting fresh, and make sure the target
     /// file exists at full size so workers can write at arbitrary offsets.
-    fn prepare(
+    async fn prepare(
         &self,
         request: &Request,
         path: &Path,
@@ -418,36 +507,59 @@ impl Downloader {
         caps: &Capabilities,
         connections: u8,
     ) -> Result<(Vec<Chunk>, bool)> {
-        let saved = ResumeState::load(path)
-            .filter(|s| s.can_resume(&request.url, total, caps.validator.as_deref()));
+        let url = request.url.clone();
+        let task_path = path.to_path_buf();
+        let validator = caps.validator.clone();
+        tokio::task::spawn_blocking(move || {
+            let saved = ResumeState::load(&task_path)
+                .filter(|s| s.can_resume(&url, total, validator.as_deref()));
 
-        // A sidecar that no longer matches the remote file is the dangerous
-        // case: resuming would splice two different files together.
-        if let Some(state) = saved {
-            if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() == total) {
-                return Ok((state.chunks, true));
+            // A sidecar that no longer matches the remote file is the dangerous
+            // case: resuming would splice two different files together.
+            if let Some(state) = saved {
+                if std::fs::metadata(&task_path).is_ok_and(|metadata| metadata.len() == total) {
+                    return Ok((state.chunks, true));
+                }
+                // Sidecar without the partial file: nothing to resume into.
+                ResumeState::discard(&task_path);
+            } else if ResumeState::load(&task_path).is_some() {
+                tracing::warn!(
+                    path = %task_path.display(),
+                    "remote file changed since the last attempt; restarting from zero"
+                );
+                ResumeState::discard(&task_path);
             }
-            // Sidecar without the partial file: nothing to resume into.
-            ResumeState::discard(path);
-        } else if ResumeState::load(path).is_some() {
-            tracing::warn!(
-                path = %path.display(),
-                "remote file changed since the last attempt; restarting from zero"
-            );
-            ResumeState::discard(path);
-        }
 
-        let file = std::fs::File::create(path).map_err(|source| Error::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        // Preallocate so every worker's offset is already valid.
-        file.set_len(total).map_err(|source| Error::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+            if let Some(parent) = task_path.parent() {
+                if let Ok(available) = fs2::available_space(parent) {
+                    if available < total {
+                        return Err(Error::InsufficientSpace {
+                            needed: total,
+                            available,
+                        });
+                    }
+                }
+            }
 
-        Ok((chunk::plan(total, connections), false))
+            let file = std::fs::File::create(&task_path).map_err(|source| Error::Io {
+                path: task_path.clone(),
+                source,
+            })?;
+            #[cfg(windows)]
+            mark_sparse(&file);
+            // Preallocate so every worker's offset is already valid.
+            file.set_len(total).map_err(|source| Error::Io {
+                path: task_path.clone(),
+                source,
+            })?;
+
+            Ok((chunk::plan(total, connections), false))
+        })
+        .await
+        .map_err(|e| Error::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::other(e.to_string()),
+        })?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -488,6 +600,7 @@ impl Downloader {
                 headers: request.headers.clone(),
                 limiter: Arc::clone(&self.limiter),
                 limited: Arc::clone(&self.limited),
+                host_caps: Arc::clone(&self.host_caps),
                 persist: persist.clone(),
                 path: path.to_path_buf(),
                 cancel: workers_cancel.clone(),
@@ -615,6 +728,7 @@ impl Downloader {
                 bytes_per_second: 0,
                 state: DownloadState::Finished,
                 active_connections: 0,
+                segments: None,
             });
             return Ok(Outcome::Completed {
                 path,
@@ -632,6 +746,7 @@ impl Downloader {
             bytes_per_second: 0,
             state: DownloadState::Paused,
             active_connections: 0,
+            segments: None,
         });
 
         debug_assert!(cancel.is_cancelled(), "incomplete download without cancel");
@@ -706,12 +821,13 @@ impl Downloader {
         // Never leave a segmented checkpoint attached to a truncated stream.
         ResumeState::discard(path);
 
-        let mut file = tokio::fs::File::create(path)
+        let file = tokio::fs::File::create(path)
             .await
             .map_err(|source| Error::Io {
                 path: path.to_path_buf(),
                 source,
             })?;
+        let mut writer = tokio::io::BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
 
         let mut stream = response.bytes_stream();
         let mut downloaded = 0u64;
@@ -729,14 +845,14 @@ impl Downloader {
             };
             let bytes = item?;
 
-            // See the comment in `fetch_range`: the lock must stay held across
-            // the sleep, not just across the delay computation.
             if self.limited.load(Ordering::Acquire) {
-                let mut limiter = tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    limiter = self.limiter.lock() => limiter,
+                let delay = {
+                    let mut limiter = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        limiter = self.limiter.lock() => limiter,
+                    };
+                    limiter.delay_for(bytes.len() as u64, Instant::now())
                 };
-                let delay = limiter.delay_for(bytes.len() as u64, Instant::now());
                 if delay > Duration::ZERO {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
@@ -745,7 +861,7 @@ impl Downloader {
                 }
             }
 
-            file.write_all(&bytes).await.map_err(|source| Error::Io {
+            writer.write_all(&bytes).await.map_err(|source| Error::Io {
                 path: path.to_path_buf(),
                 source,
             })?;
@@ -763,10 +879,11 @@ impl Downloader {
                 bytes_per_second: meter.bytes_per_second(),
                 state: DownloadState::Downloading,
                 active_connections: 1, // single-stream fallback
+                segments: None,
             });
         }
 
-        file.flush().await.map_err(|source| Error::Io {
+        writer.flush().await.map_err(|source| Error::Io {
             path: path.to_path_buf(),
             source,
         })?;
@@ -779,6 +896,7 @@ impl Downloader {
                 bytes_per_second: 0,
                 state: DownloadState::Paused,
                 active_connections: 0,
+                segments: None,
             });
             return Ok(Outcome::Paused {
                 path: path.to_path_buf(),
@@ -797,6 +915,7 @@ impl Downloader {
             bytes_per_second: 0,
             state: DownloadState::Finished,
             active_connections: 0,
+            segments: None,
         });
 
         Ok(Outcome::Completed {
@@ -859,6 +978,7 @@ struct WorkerCtx {
     headers: Headers,
     limiter: Arc<tokio::sync::Mutex<RateLimit>>,
     limited: Arc<AtomicBool>,
+    host_caps: Arc<Mutex<HashMap<String, (u8, Instant)>>>,
     persist: watch::Sender<Option<ResumeState>>,
     path: PathBuf,
     cancel: CancellationToken,
@@ -882,7 +1002,7 @@ async fn worker(mut ctx: WorkerCtx) -> Result<()> {
     let mut attempt = 0u32;
     // Download-wide bytes as of this worker's last failure: whether anything
     // arrived since is what tells a flaky connection from a dead network.
-    let mut baseline = ctx.shared.lock().expect("engine mutex poisoned").downloaded();
+    let mut baseline = ctx.shared.lock().expect("engine mutex poisoned").total_received;
 
     loop {
         if ctx.cancel.is_cancelled() {
@@ -923,7 +1043,7 @@ async fn worker(mut ctx: WorkerCtx) -> Result<()> {
         match result {
             Ok(()) => {
                 attempt = 0;
-                baseline = ctx.shared.lock().expect("engine mutex poisoned").downloaded();
+                baseline = ctx.shared.lock().expect("engine mutex poisoned").total_received;
             }
             Err(e) if e.is_retryable() => match recover(&ctx, &e, &mut attempt, &mut baseline) {
                 Recovery::Retry(delay) => {
@@ -959,15 +1079,23 @@ async fn worker(mut ctx: WorkerCtx) -> Result<()> {
 /// fewer connections, so the worker gives its range back instead of retrying.
 fn recover(ctx: &WorkerCtx, error: &Error, attempt: &mut u32, baseline: &mut u64) -> Recovery {
     let mut guard = ctx.shared.lock().expect("engine mutex poisoned");
-    let downloaded = guard.downloaded();
-    let progressed = downloaded > *baseline;
-    *baseline = downloaded;
+    let received = guard.total_received;
+    let progressed = received > *baseline;
+    *baseline = received;
 
     let refused = matches!(error, Error::UnexpectedStatus { .. });
     let active = guard.active_workers.load(Ordering::Relaxed);
     if progressed && refused && active > 1 {
         guard.pending_slots.push(ctx.slot);
-        guard.connection_cap = guard.connection_cap.min(active - 1).max(1);
+        let new_cap = guard.connection_cap.min(active - 1).max(1);
+        guard.connection_cap = new_cap;
+        drop(guard);
+        if let Some(host) = host_key(&ctx.url) {
+            ctx.host_caps
+                .lock()
+                .expect("host_caps mutex poisoned")
+                .insert(host, (new_cap, Instant::now()));
+        }
         return Recovery::Retire;
     }
     if progressed && !refused {
@@ -1064,148 +1192,100 @@ async fn fetch_range(
     let mut meter = SpeedMeter::default();
     let mut last_judged = started;
     let judge_every = ctx.options.slow_connection_grace.min(JUDGE_EVERY);
+    let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_BUFFER_BYTES);
+    let mut reserved: u64 = 0;
+
+    let release_unwritten = |ctx: &WorkerCtx, unwritten: u64| {
+        if unwritten > 0 {
+            let mut guard = ctx.shared.lock().expect("engine mutex poisoned");
+            guard.chunks[ctx.slot].claimed -= unwritten;
+        }
+    };
 
     loop {
         let item = tokio::select! {
             _ = ctx.cancel.cancelled() => break,
             item = tokio::time::timeout(ctx.options.stall_timeout, stream.next()) =>
-                item.map_err(|_| {
-                    tracing::warn!(stall_secs = ctx.options.stall_timeout.as_secs_f32(), "connection stalled; reconnecting");
-                    Error::NetworkTimeout
-                })?,
+                match item {
+                    Ok(item) => item,
+                    Err(_) => {
+                        if !write_buf.is_empty() {
+                            if flush_range_buffer(&ctx, file, &mut write_buf).await.is_err() {
+                                release_unwritten(&ctx, reserved + write_buf.len() as u64);
+                                return Err(Error::NetworkTimeout);
+                            }
+                        }
+                        release_unwritten(&ctx, reserved);
+                        tracing::warn!(stall_secs = ctx.options.stall_timeout.as_secs_f32(), "connection stalled; reconnecting");
+                        return Err(Error::NetworkTimeout);
+                    }
+                },
         };
         let Some(item) = item else {
             break;
         };
-        let bytes = item?;
-
-        // Reserve the region before writing, under the same lock that reads
-        // `end`. A peer may steal the tail of this chunk while the request is
-        // in flight; claiming atomically is what stops both workers from
-        // writing the same bytes and double-counting them.
-        let claim = {
-            let mut guard = ctx.shared.lock().expect("engine mutex poisoned");
-            let c = &mut guard.chunks[ctx.slot];
-            let available = c.end.saturating_sub(c.cursor());
-            let n = available.min(bytes.len() as u64);
-            c.claimed += n;
-            n
+        let bytes = match item {
+            Ok(b) => b,
+            Err(e) => {
+                if !write_buf.is_empty() {
+                    let _ = flush_range_buffer(&ctx, file, &mut write_buf).await;
+                }
+                release_unwritten(&ctx, reserved + write_buf.len() as u64);
+                return Err(e.into());
+            }
         };
 
-        if claim == 0 {
-            // The rest of this chunk was stolen; the remainder of the response
-            // belongs to another worker now.
-            break;
-        }
-
-        // Throttled after the bytes are already off the wire, not before —
-        // delaying the write (and so the next `stream.next()`) is what slows
-        // the loop down; there is no way to un-receive a TCP payload that
-        // already arrived.
-        //
-        // The lock is held across the sleep itself: computing a delay and
-        // releasing the lock before sleeping would let concurrent workers
-        // each compute their delay against the same near-zero elapsed time
-        // and then sleep in parallel, so their waits would overlap instead
-        // of compound — N connections would add up to N times the cap
-        // instead of sharing it. Serializing the sleep is what makes the
-        // next waiter's own delay reflect real elapsed time.
-        if ctx.limited.load(Ordering::Acquire) {
-            let mut limiter = tokio::select! {
-                _ = ctx.cancel.cancelled() => {
-                    ctx.shared.lock().expect("engine mutex poisoned").chunks[ctx.slot].claimed -= claim;
-                    break;
-                },
-                limiter = ctx.limiter.lock() => limiter,
-            };
-            let delay = limiter.delay_for(claim, Instant::now());
-            if delay > Duration::ZERO {
-                tokio::select! {
-                    _ = ctx.cancel.cancelled() => {},
-                    _ = tokio::time::sleep(delay) => {},
-                }
-            }
-        }
-
-        if let Err(source) = file.write_all(&bytes[..claim as usize]).await {
-            // Release the reservation so the bytes are re-fetched rather than
-            // silently skipped.
-            let mut guard = ctx.shared.lock().expect("engine mutex poisoned");
-            guard.chunks[ctx.slot].claimed -= claim;
-            return Err(Error::Io {
-                path: ctx.path.clone(),
-                source,
-            });
-        }
-
+        let needed = bytes.len() as u64;
         let now = Instant::now();
-        meter.record(claim, now);
-        let mut too_slow = false;
-        let snapshot = {
+        meter.record(needed, now);
+        let too_slow = {
             let mut guard = ctx.shared.lock().expect("engine mutex poisoned");
-            let c = &mut guard.chunks[ctx.slot];
-            // Promote the reservation to written now that it is on disk.
-            c.claimed -= claim;
-            c.downloaded += claim;
-            let remaining = c.remaining();
-            guard.meter.record(claim, now);
-
-            if now.duration_since(started) >= ctx.options.slow_connection_grace {
+            if reserved < needed {
+                let batch_target = (WRITE_BUFFER_BYTES as u64).max(needed);
+                let c = &mut guard.chunks[ctx.slot];
+                let available = c.end.saturating_sub(c.cursor());
+                let extra = available.min(batch_target - reserved);
+                c.claimed += extra;
+                reserved += extra;
+            }
+            let take = reserved.min(needed);
+            if take > 0 {
+                guard.total_received += take;
+                guard.meter.record(take, now);
+            }
+            if take > 0 && now.duration_since(started) >= ctx.options.slow_connection_grace {
                 let rate = meter.bytes_per_second();
                 guard.worker_rates.insert(ctx.worker, rate);
                 if now.duration_since(last_judged) >= judge_every {
                     last_judged = now;
-                    // A throttled transfer's speeds say nothing about paths,
-                    // and a nearly finished range is not worth a reconnect.
-                    too_slow = !ctx.limited.load(Ordering::Acquire)
+                    let remaining = guard.chunks[ctx.slot].remaining();
+                    !ctx.limited.load(Ordering::Acquire)
                         && remaining >= ctx.options.min_steal_bytes
                         && guard
                             .peer_median(ctx.worker)
-                            .is_some_and(|median| rate.saturating_mul(SLOW_PEER_RATIO) < median);
+                            .is_some_and(|median| rate.saturating_mul(SLOW_PEER_RATIO) < median)
+                } else {
+                    false
                 }
+            } else {
+                false
             }
-
-            let downloaded = guard.downloaded();
-            let rate = guard.meter.bytes_per_second();
-            // Read active_connections before the optional guard drop below, since
-            // the guard may be released early when the persist timer fires.
-            let active_connections = guard.active_workers.load(Ordering::Relaxed);
-            let emit = guard.last_emit.elapsed() >= PROGRESS_INTERVAL;
-            if emit {
-                guard.last_emit = Instant::now();
-            }
-
-            // Checkpoint resume state on a timer, not per data chunk. The
-            // write itself happens on the persister task (see
-            // [`spawn_persister`]), never on this network loop.
-            if guard.last_persist.elapsed() >= ctx.options.persist_every {
-                guard.last_persist = Instant::now();
-                let state = ResumeState {
-                    url: ctx.url.clone(),
-                    total: ctx.total,
-                    validator: ctx.validator.clone(),
-                    chunks: guard.chunks.clone(),
-                };
-                drop(guard);
-                ctx.persist.send_replace(Some(state));
-            }
-
-            emit.then_some(Progress {
-                id: ctx.id,
-                downloaded_bytes: downloaded,
-                total_bytes: Some(ctx.total),
-                bytes_per_second: rate,
-                state: DownloadState::Downloading,
-                active_connections,
-            })
         };
 
-        if let Some(snapshot) = snapshot {
-            let _ = ctx.progress.send(snapshot);
+        let take = reserved.min(needed) as usize;
+        if take == 0 {
+            // The rest of this chunk was stolen; the remainder of the response
+            // belongs to another worker now.
+            break;
         }
+        reserved -= take as u64;
+        write_buf.extend_from_slice(&bytes[..take]);
 
         if too_slow {
-            // Treated like a stall: retried at once, since peers are healthy.
+            if !write_buf.is_empty() {
+                let _ = flush_range_buffer(&ctx, file, &mut write_buf).await;
+            }
+            release_unwritten(&ctx, reserved + write_buf.len() as u64);
             tracing::warn!(
                 bytes_per_second = meter.bytes_per_second(),
                 "connection far slower than its peers; reconnecting"
@@ -1213,11 +1293,54 @@ async fn fetch_range(
             return Err(Error::NetworkTimeout);
         }
 
-        if claim < bytes.len() as u64 {
+        if ctx.limited.load(Ordering::Acquire) {
+            let delay = {
+                let mut limiter = tokio::select! {
+                    _ = ctx.cancel.cancelled() => {
+                        if !write_buf.is_empty() {
+                            let _ = flush_range_buffer(&ctx, file, &mut write_buf).await;
+                        }
+                        release_unwritten(&ctx, reserved + write_buf.len() as u64);
+                        return Ok(());
+                    },
+                    limiter = ctx.limiter.lock() => limiter,
+                };
+                limiter.delay_for(take as u64, Instant::now())
+            };
+            if delay > Duration::ZERO {
+                tokio::select! {
+                    _ = ctx.cancel.cancelled() => {
+                        if !write_buf.is_empty() {
+                            let _ = flush_range_buffer(&ctx, file, &mut write_buf).await;
+                        }
+                        release_unwritten(&ctx, reserved + write_buf.len() as u64);
+                        return Ok(());
+                    },
+                    _ = tokio::time::sleep(delay) => {},
+                }
+            }
+        }
+
+        if write_buf.len() >= WRITE_BUFFER_BYTES || take < bytes.len() {
+            if let Err(e) = flush_range_buffer(&ctx, file, &mut write_buf).await {
+                release_unwritten(&ctx, reserved + write_buf.len() as u64);
+                return Err(e);
+            }
+        }
+
+        if take < bytes.len() {
             // Hit the shrunken end; the rest of this response is not ours.
             break;
         }
     }
+
+    if !write_buf.is_empty() {
+        if let Err(e) = flush_range_buffer(&ctx, file, &mut write_buf).await {
+            release_unwritten(&ctx, reserved + write_buf.len() as u64);
+            return Err(e);
+        }
+    }
+    release_unwritten(&ctx, reserved);
 
     file.flush().await.map_err(|source| Error::Io {
         path: ctx.path.clone(),
@@ -1231,6 +1354,113 @@ async fn fetch_range(
     }
 
     Ok(())
+}
+
+async fn flush_range_buffer(
+    ctx: &WorkerCtx,
+    file: &mut tokio::fs::File,
+    write_buf: &mut Vec<u8>,
+) -> Result<()> {
+    let written = write_buf.len() as u64;
+    if written == 0 {
+        return Ok(());
+    }
+    // `write_all` can return before the OS write has finished, with the error
+    // (a full disk, for one) only reported by the next call. Flush before
+    // counting the bytes, so the resume state never claims data that is not there.
+    let write = async {
+        file.write_all(write_buf).await?;
+        file.flush().await
+    };
+    write.await.map_err(|source| Error::Io {
+        path: ctx.path.clone(),
+        source,
+    })?;
+    write_buf.clear();
+
+    let snapshot = {
+        let mut guard = ctx.shared.lock().expect("engine mutex poisoned");
+        let c = &mut guard.chunks[ctx.slot];
+        c.claimed -= written;
+        c.downloaded += written;
+        guard.total_downloaded += written;
+
+        let downloaded = guard.downloaded();
+        let rate = guard.meter.bytes_per_second();
+        let active_connections = guard.active_workers.load(Ordering::Relaxed);
+        let emit = guard.last_emit.elapsed() >= PROGRESS_INTERVAL;
+        if emit {
+            guard.last_emit = Instant::now();
+        }
+
+        let segments = emit.then(|| {
+            guard
+                .chunks
+                .iter()
+                .take(32)
+                .map(|c| crate::model::SegmentProgress {
+                    start: c.start,
+                    end: c.end,
+                    downloaded: c.downloaded,
+                })
+                .collect()
+        });
+
+        if guard.last_persist.elapsed() >= ctx.options.persist_every {
+            guard.last_persist = Instant::now();
+            let state = ResumeState {
+                url: ctx.url.clone(),
+                total: ctx.total,
+                validator: ctx.validator.clone(),
+                chunks: guard.chunks.clone(),
+            };
+            drop(guard);
+            ctx.persist.send_replace(Some(state));
+        }
+
+        emit.then_some(Progress {
+            id: ctx.id,
+            downloaded_bytes: downloaded,
+            total_bytes: Some(ctx.total),
+            bytes_per_second: rate,
+            state: DownloadState::Downloading,
+            active_connections,
+            segments,
+        })
+    };
+
+    if let Some(snapshot) = snapshot {
+        let _ = ctx.progress.send(snapshot);
+    }
+    Ok(())
+}
+
+fn host_key(url: &str) -> Option<String> {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+}
+
+#[cfg(windows)]
+fn mark_sparse(file: &std::fs::File) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+
+    let mut returned: u32 = 0;
+    unsafe {
+        DeviceIoControl(
+            file.as_raw_handle() as HANDLE,
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+    }
 }
 
 // Keep the model import meaningful for downstream users of this module.

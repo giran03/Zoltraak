@@ -184,6 +184,42 @@ pub fn required_capabilities() -> RequiredCapabilities {
     serde_json::from_str(include_str!("../media_capabilities.json")).expect("media_capabilities.json is valid")
 }
 
+/// The hardware H.264/HEVC encoders that work on this machine, probed once.
+///
+/// `ffmpeg -encoders` lists what was compiled in, not what the hardware can
+/// run, so every listed candidate also has to encode one test frame.
+pub fn detect_hw_encoders() -> Vec<String> {
+    static HW_ENCODERS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    HW_ENCODERS
+        .get_or_init(|| {
+            let Ok(output) = std_ffmpeg_command()
+                .args(["-hide_banner", "-encoders"])
+                .output()
+            else {
+                return Vec::new();
+            };
+            if !output.status.success() {
+                return Vec::new();
+            }
+            let text = String::from_utf8_lossy(&output.stdout);
+            const CANDIDATES: [&str; 4] = ["h264_nvenc", "h264_qsv", "h264_amf", "hevc_nvenc"];
+            CANDIDATES
+                .iter()
+                .filter(|name| text.contains(*name) && encoder_runs(name))
+                .map(|s| (*s).to_string())
+                .collect()
+        })
+        .clone()
+}
+
+fn encoder_runs(encoder: &str) -> bool {
+    std_ffmpeg_command()
+        .args(["-hide_banner", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=256x256:r=25"])
+        .args(["-frames:v", "1", "-pix_fmt", "yuv420p", "-c:v", encoder, "-f", "null", "-"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
 #[cfg(test)]
 mod capability_tests {
     #[test]

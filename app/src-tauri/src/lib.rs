@@ -17,6 +17,7 @@ use std::str::FromStr;
 pub mod browser;
 pub mod ffmpeg;
 pub mod updater;
+mod updater_auto;
 mod media_preview;
 mod discord_links;
 mod updater_cache;
@@ -27,6 +28,7 @@ mod file_drop;
 mod queue_push;
 mod webview_power;
 mod tray_menu;
+mod zip_extract;
 
 use tauri_plugin_dialog::DialogExt;
 
@@ -271,6 +273,7 @@ async fn add_download(
     filename: Option<String>,
     headers: Option<Vec<(String, String)>>,
     auto_discord: Option<bool>,
+    priority: Option<i64>,
 ) -> IpcResult<String> {
     let url = url.trim().to_string();
     if url.is_empty() {
@@ -282,6 +285,9 @@ async fn add_download(
         return Err("Only http:// and https:// URLs are supported.".to_string().into());
     }
 
+    let explicit_directory = directory
+        .as_deref()
+        .is_some_and(|d| !d.trim().is_empty());
     let directory = directory
         .filter(|d| !d.trim().is_empty())
         .map(PathBuf::from)
@@ -296,7 +302,9 @@ async fn add_download(
         .map_err(|e| IpcError::from(format!("invalid destination folder: {e}")))?;
 
     let mut new = NewDownload::new(url, directory);
+    new.categorize = !explicit_directory;
     new.connections = connections;
+    new.priority = priority.unwrap_or(0);
     new.headers = zoltraak_core::headers::sanitize(headers.unwrap_or_default());
     if let Some(name) = filename {
         // Only the last path segment is used, which both preserves a name that
@@ -335,6 +343,69 @@ async fn resume_download(
     sup.resume(parse_id(&id)?).await?;
     let _ = push_queue(&app, &sup).await;
     Ok(())
+}
+
+#[tauri::command]
+async fn update_download_url(
+    app: tauri::AppHandle,
+    sup: tauri::State<'_, Supervisor>,
+    id: String,
+    url: String,
+) -> IpcResult<()> {
+    sup.update_download_url(parse_id(&id)?, url, None).await?;
+    let _ = push_queue(&app, &sup).await;
+    Ok(())
+}
+
+#[tauri::command]
+fn detect_hw_encoders() -> Vec<String> {
+    zoltraak_core::media_tools::detect_hw_encoders()
+}
+
+/// Set when the saved proxy could not be applied at launch, so the window can
+/// say that traffic is going out directly.
+struct ProxyWarning(Option<String>);
+
+#[tauri::command]
+fn proxy_startup_warning(warning: tauri::State<'_, ProxyWarning>) -> Option<String> {
+    warning.0.clone()
+}
+
+#[tauri::command]
+async fn test_proxy_connection(url: String) -> IpcResult<String> {
+    let proxy = zoltraak_core::settings::ProxySettings {
+        enabled: true,
+        url: url.clone(),
+        bypass_hosts: Vec::new(),
+    };
+    let builder = zoltraak_core::downloader::apply_proxy(
+        zoltraak_core::downloader::api_client_builder(),
+        &proxy,
+    )?;
+    let client = builder
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|e| IpcError::from(format!("Could not build proxy client: {e}")))?;
+    let resp = client
+        .head("https://example.com")
+        .send()
+        .await
+        .map_err(|e| IpcError::from(format!("Proxy connection failed: {e}")))?;
+    Ok(format!("Connected (HTTP {})", resp.status().as_u16()))
+}
+
+#[tauri::command]
+async fn verify_file_checksum(
+    path: String,
+    algorithm: String,
+    expected: Option<String>,
+) -> IpcResult<zoltraak_core::file_status::ChecksumResult> {
+    Ok(zoltraak_core::file_status::verify_file_checksum(
+        std::path::Path::new(&path),
+        &algorithm,
+        expected.as_deref(),
+    )
+    .await?)
 }
 
 #[tauri::command]
@@ -1665,6 +1736,7 @@ fn set_extension_theme(
     theme: serde_json::Value,
     guide_theme: serde_json::Value,
 ) {
+    tray_menu::sync_theme(&guide_theme);
     *state.extension_theme.write().expect("theme lock poisoned") = theme;
     *state.guide_theme.write().expect("theme lock poisoned") = guide_theme;
 }
@@ -1733,6 +1805,7 @@ async fn update_settings(
         sync_autostart(settings.start_on_launch);
     }
     sup.update_settings(settings).await?;
+    tray_menu::refresh_open();
     Ok(())
 }
 
@@ -2145,10 +2218,7 @@ async fn start_api(
         });
     }
 
-    let resolved_default_dir = supervisor
-        .settings()
-        .default_directory
-        .unwrap_or_else(|| downloads_dir(handle));
+    let system_default_dir = downloads_dir(handle);
 
     let (folder_picker_tx, mut folder_picker_rx) =
         tokio::sync::mpsc::unbounded_channel::<zoltraak_api::FolderPickerRequest>();
@@ -2204,7 +2274,7 @@ async fn start_api(
         music: Some(music.clone()),
         music_prefill_tx: Some(music_prefill_tx),
         remux: remux.clone(),
-        default_directory: std::sync::Arc::new(resolved_default_dir),
+        default_directory: std::sync::Arc::new(system_default_dir),
         download_prefill_tx: Some(download_prefill_tx),
         image_prefill_tx: Some(image_prefill_tx),
         prefill_tx: Some(prefill_tx),
@@ -2270,13 +2340,34 @@ fn downloads_dir(app: &tauri::AppHandle) -> PathBuf {
 }
 
 /// What the tray icon and its menu can do: "show", "folder" or "quit".
+/// Hide the main window to the tray without losing a minimized state.
+///
+/// The windowing layer only notices some minimizes (not Win+D, for one). If it
+/// does not know the window is minimized, hiding it strips the native minimized
+/// style, and the window comes back as a title-bar stub parked off screen that
+/// nothing can restore. Minimizing an already minimized window only syncs it.
+fn hide_to_tray(window: &tauri::Window) {
+    if window.is_minimized().unwrap_or(false) {
+        let _ = window.minimize();
+    }
+    let _ = window.hide();
+}
+
 fn tray_action(app: &tauri::AppHandle, action: &str) {
     match action {
         "show" => {
+            tray_menu::dismiss_open();
             if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
                 let _ = window.unminimize();
+                let _ = window.show();
                 let _ = window.set_focus();
+            } else if let Some(cfg) = app.config().app.windows.iter().find(|w| w.label == "main") {
+                if let Ok(builder) = tauri::WebviewWindowBuilder::from_config(app, cfg) {
+                    if let Ok(window) = builder.build() {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                }
             }
         }
         "folder" => {
@@ -2285,27 +2376,24 @@ fn tray_action(app: &tauri::AppHandle, action: &str) {
                 let _ = zoltraak_core::shell::reveal_dir(&dir);
             }
         }
+        "throttle" => {
+            if let Some(sup) = app.try_state::<Supervisor>() {
+                let sup = sup.inner().clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut next = sup.settings();
+                    next.bandwidth_limit_bytes_per_sec = if next.bandwidth_limit_bytes_per_sec.is_some() {
+                        None
+                    } else {
+                        Some(5 * 1024 * 1024)
+                    };
+                    let _ = sup.update_settings(next).await;
+                    tray_menu::refresh_open();
+                });
+            }
+        }
         "quit" => app.exit(0),
         _ => {}
     }
-}
-
-/// The tray menu page has mounted; show it if it was opened while loading.
-#[tauri::command]
-fn tray_menu_ready(window: tauri::WebviewWindow) {
-    if window.label() == tray_menu::LABEL {
-        tray_menu::ready(window.app_handle());
-    }
-}
-
-/// An item chosen in the tray menu (or "close" for Escape).
-#[tauri::command]
-fn tray_menu_action(window: tauri::WebviewWindow, action: String) {
-    if window.label() != tray_menu::LABEL {
-        return;
-    }
-    tray_menu::dismiss(&window);
-    tray_action(window.app_handle(), &action);
 }
 
 #[tauri::command]
@@ -2346,8 +2434,8 @@ pub fn run() {
             let is_silent = args.iter().any(|a| is_silent_arg(a));
             if !is_silent {
                 if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
                     let _ = window.unminimize();
+                    let _ = window.show();
                     let _ = window.set_focus();
                 }
             }
@@ -2388,18 +2476,34 @@ pub fn run() {
             // Check in the background; downloads and installs remain user-controlled.
             updater::spawn_background_updater(handle.clone());
 
-            let supervisor = tauri::async_runtime::block_on(async {
+            let (supervisor, startup_proxy, proxy_warning) = tauri::async_runtime::block_on(async {
                 let queue = Queue::open(&db).await?;
-                let client = zoltraak_core::downloader::client_builder()
+                let saved_settings = queue.load_settings().await.unwrap_or_default();
+                let mut proxy_warning = None;
+                let builder = zoltraak_core::downloader::apply_proxy(
+                    zoltraak_core::downloader::client_builder(),
+                    &saved_settings.proxy,
+                )
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "ignoring invalid saved proxy settings");
+                    proxy_warning = Some(e.to_string());
+                    zoltraak_core::downloader::client_builder()
+                });
+                let client = builder
                     .build()
                     .expect("failed to build the HTTP client");
 
-                Ok::<_, zoltraak_core::Error>(Supervisor::start(
-                    queue,
-                    Downloader::new(client, Options::default()),
-                    RunnerConfig::default(),
+                Ok::<_, zoltraak_core::Error>((
+                    Supervisor::start(
+                        queue,
+                        Downloader::new(client, Options::default()),
+                        RunnerConfig::default(),
+                    ),
+                    saved_settings.proxy,
+                    proxy_warning,
                 ))
             })?;
+            app.manage(ProxyWarning(proxy_warning));
 
             tracing::info!(db = %db.display(), "engine started");
             app.manage(supervisor.clone());
@@ -2462,19 +2566,43 @@ pub fn run() {
             // download, so they only queue a row and return.
             let queue_deliveries = discord.clone();
             let queue_auto_send = auto_send.clone();
+            let sup_for_zip = supervisor.clone();
+            let zip_app = handle.clone();
             supervisor.on_finished(std::sync::Arc::new(move |id, path| {
                 let discord = queue_deliveries.clone();
                 let auto_send = queue_auto_send.clone();
                 let source_id = id.to_string();
+                let should_extract = sup_for_zip.settings().auto_extract_zip
+                    && path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+                let zip_path = path.clone();
+                let app_for_zip = zip_app.clone();
+                let finishing = updater_auto::Finishing::begin();
                 tauri::async_runtime::spawn(async move {
+                    let _finishing = finishing;
+                    if should_extract {
+                        let report = tokio::task::spawn_blocking(move || zip_extract::extract_and_report(&zip_path)).await;
+                        if let Ok(report) = report {
+                            let _ = app_for_zip.emit(zip_extract::EXTRACT_EVENT, report);
+                        }
+                    }
                     deliver_if_wanted(&discord, &auto_send, DeliverySource::Download, Some(source_id), path).await;
                 });
             }));
 
             let video_deliveries = discord.clone();
             let video_auto_send = auto_send.clone();
+            let stream_client = zoltraak_core::downloader::apply_proxy(
+                zoltraak_core::downloader::client_builder(),
+                &startup_proxy,
+            )
+            .unwrap_or_else(|_| zoltraak_core::downloader::client_builder())
+            .build()
+            .expect("failed to build the stream HTTP client");
             let video = tauri::async_runtime::block_on(async {
-                let video = VideoManager::new(reqwest::Client::new(), supervisor.queue().pool())
+                let video = VideoManager::new(stream_client.clone(), supervisor.queue().pool())
                     .with_rate_limiter(supervisor.rate_limiter())
                     .with_session_vault(std::sync::Arc::clone(&vault))
                     .with_completion_hook(std::sync::Arc::new(move |id, path| {
@@ -2496,7 +2624,7 @@ pub fn run() {
             let music_deliveries = discord.clone();
             let music_auto_send = auto_send.clone();
             let music = tauri::async_runtime::block_on(async {
-                let music = MusicManager::new(reqwest::Client::new(), supervisor.queue().pool())
+                let music = MusicManager::new(stream_client, supervisor.queue().pool())
                     .with_rate_limiter(supervisor.rate_limiter())
                     .with_session_vault(std::sync::Arc::clone(&vault))
                     .with_completion_hook(std::sync::Arc::new(move |id, path| {
@@ -2554,13 +2682,9 @@ pub fn run() {
             // One emitter for all windows, rather than each window polling.
             tauri::async_runtime::spawn(queue_push::run(handle.clone(), supervisor.clone(), QUEUE_EVENT));
 
-            // Sync autostart on launch
-            if supervisor.settings().start_on_launch {
-                sync_autostart(true);
-            }
-
             // System tray icon setup
-            // No native menu: right-click opens the themed `tray_menu` window.
+            // Native Win32 layered window menu: zero WebView, theme-synced, anchored.
+            tray_menu::init(&handle);
             let mut tray_builder = TrayIconBuilder::with_id("main")
                 .show_menu_on_left_click(false)
                 .tooltip("Zoltraak")
@@ -2581,7 +2705,6 @@ pub fn run() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
             let _ = tray_builder.build(app)?;
-            app_icon::restore(app.handle());
 
             // Show the main window on regular launch; keep hidden if launched silently to tray on boot.
             if !is_silent_launch() {
@@ -2590,6 +2713,16 @@ pub fn run() {
                     let _ = window.set_focus();
                 }
             }
+
+            // Defer non-critical startup work until after the window is shown.
+            let boot_handle = app.handle().clone();
+            let boot_autostart = supervisor.settings().start_on_launch;
+            tauri::async_runtime::spawn_blocking(move || {
+                if boot_autostart {
+                    sync_autostart(true);
+                }
+                app_icon::restore(&boot_handle);
+            });
 
             Ok(())
         })
@@ -2601,20 +2734,11 @@ pub fn run() {
                     webview_power::shown(&webview);
                 }
             }
-            // The tray menu closes like a native one: on any click elsewhere.
-            if window.label() == tray_menu::LABEL {
-                if let tauri::WindowEvent::Focused(false) = event {
-                    if let Some(webview) = window.get_webview_window(tray_menu::LABEL) {
-                        tray_menu::dismiss(&webview);
-                    }
-                }
-                return;
-            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if let Some(sup) = window.try_state::<Supervisor>() {
                     if sup.settings().close_to_tray {
                         api.prevent_close();
-                        let _ = window.hide();
+                        hide_to_tray(window);
                         if let Some(webview) = window.get_webview_window(window.label()) {
                             webview_power::hidden(&webview);
                         }
@@ -2627,7 +2751,7 @@ pub fn run() {
                     if is_min {
                         if let Some(sup) = window.try_state::<Supervisor>() {
                             if sup.settings().minimize_to_tray {
-                                let _ = window.hide();
+                                hide_to_tray(window);
                                 if let Some(webview) = window.get_webview_window(window.label()) {
                                     webview_power::hidden(&webview);
                                 }
@@ -2647,8 +2771,6 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             app_icon::sync_app_icon,
-            tray_menu_ready,
-            tray_menu_action,
             set_extension_theme,
             window_corners::set_window_corners,
             engine_ready,
@@ -2660,6 +2782,11 @@ pub fn run() {
             add_download,
             pause_download,
             resume_download,
+            update_download_url,
+            verify_file_checksum,
+            detect_hw_encoders,
+            test_proxy_connection,
+            proxy_startup_warning,
             remove_download,
             reveal_download,
             download_file_status,
@@ -2702,6 +2829,7 @@ pub fn run() {
             updater::check_for_updates,
             updater::download_update,
             updater::update_progress,
+            updater::update_status,
             updater::install_on_next_start,
             updater::install_and_restart,
             get_app_version,

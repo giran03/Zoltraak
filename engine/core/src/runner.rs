@@ -227,12 +227,12 @@ async fn mirror_progress(
 ) {
     let mut last = Instant::now();
     while rx.changed().await.is_ok() {
-        let snapshot = *rx.borrow();
+        let snapshot = rx.borrow().clone();
 
         // The observer runs first and on every sample: it is an in-memory map
         // write, so throttling it would only make the UI choppier for nothing.
         if let Some(hook) = &hook {
-            hook(snapshot);
+            hook(snapshot.clone());
         }
 
         if last.elapsed() < every {

@@ -943,6 +943,7 @@ impl MusicManager {
             let _ = std::fs::write(lrc, synced);
         }
 
+        crate::motw::mark_from_internet(&final_path);
         let size = std::fs::metadata(&final_path).map(|m| m.len()).ok();
         self.clear_rate(id).await;
         self.update(id, |job| {

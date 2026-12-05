@@ -251,6 +251,8 @@ pub struct Settings {
     pub rotate: u16,
     pub flip_horizontal: bool,
     pub flip_vertical: bool,
+    /// Opt-in hardware-accelerated H.264 encoding (NVENC/QSV/AMF) when available.
+    pub hardware_acceleration: bool,
 }
 
 /// A rectangle as fractions (0 to 1) of the source picture, so it holds at any resolution.
@@ -320,6 +322,7 @@ impl Default for Settings {
             rotate: 0,
             flip_horizontal: false,
             flip_vertical: false,
+            hardware_acceleration: false,
         }
     }
 }
@@ -871,15 +874,17 @@ impl Settings {
                     "0:V:0"
                 },
             );
-            add(
-                &mut args,
-                "-c:v",
-                if plan.streams.video == StreamAction::Copy {
-                    "copy"
-                } else {
-                    self.format.encoder()
-                },
-            );
+            let video_encoder: String = if plan.streams.video == StreamAction::Copy {
+                "copy".into()
+            } else if self.hardware_acceleration && self.format.encoder() == "libx264" {
+                crate::media_tools::detect_hw_encoders()
+                    .into_iter()
+                    .find(|e| e.starts_with("h264_"))
+                    .unwrap_or_else(|| "libx264".into())
+            } else {
+                self.format.encoder().into()
+            };
+            add(&mut args, "-c:v", &video_encoder);
             if plan.streams.video == StreamAction::Encode {
                 let mut filters = vec![];
                 if let Some(crop) = &self.crop {
@@ -944,20 +949,26 @@ impl Settings {
                 let target_video = budget.and_then(|b| b.video_kbps);
                 match self.format {
                     Format::Mp4 | Format::Mov | Format::Mkv => {
+                        let q = ((100 - self.quality) as f32 * 0.45 + 5.0).round() as u32;
                         if let Some(kbps) = target_video {
                             add(&mut args, "-b:v", &format!("{kbps}k"));
                             add(&mut args, "-maxrate", &format!("{}k", kbps * 3 / 2));
                             add(&mut args, "-bufsize", &format!("{}k", kbps * 2));
+                        } else if video_encoder == "h264_nvenc" {
+                            add(&mut args, "-cq", &q.to_string());
+                        } else if video_encoder == "h264_qsv" {
+                            add(&mut args, "-global_quality", &q.to_string());
+                        } else if video_encoder == "h264_amf" {
+                            add(&mut args, "-qp_i", &q.to_string());
+                            add(&mut args, "-qp_p", &q.to_string());
                         } else {
-                            add(
-                                &mut args,
-                                "-crf",
-                                &((100 - self.quality) as f32 * 0.45 + 5.0)
-                                    .round()
-                                    .to_string(),
-                            );
+                            add(&mut args, "-crf", &q.to_string());
                         }
-                        add(&mut args, "-preset", "veryfast");
+                        if video_encoder == "h264_nvenc" {
+                            add(&mut args, "-preset", "p4");
+                        } else if video_encoder != "h264_amf" {
+                            add(&mut args, "-preset", "veryfast");
+                        }
                         add(&mut args, "-pix_fmt", "yuv420p");
                     }
                     Format::Webm => {

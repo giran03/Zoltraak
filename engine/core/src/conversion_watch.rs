@@ -97,6 +97,7 @@ pub struct ConversionWatcher {
     path: Option<PathBuf>,
     rules: Arc<Mutex<Vec<WatchRule>>>,
     state: Arc<Mutex<WatchState>>,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl ConversionWatcher {
@@ -110,6 +111,7 @@ impl ConversionWatcher {
             path: Some(path),
             rules: Arc::new(Mutex::new(rules)),
             state: Arc::default(),
+            wake: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -119,6 +121,7 @@ impl ConversionWatcher {
             path: None,
             rules: Arc::default(),
             state: Arc::default(),
+            wake: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -164,6 +167,7 @@ impl ConversionWatcher {
             })?;
         }
         *self.rules.lock().expect("watch rules") = rules;
+        self.wake.notify_one();
         Ok(())
     }
 
@@ -237,13 +241,25 @@ impl ConversionWatcher {
         }
     }
 
-    /// Poll forever on a timer. Dropping the runtime stops it.
+    /// Poll only while at least one rule is enabled; otherwise sleep until rules change.
     pub fn spawn(self, manager: RemuxManager) {
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(POLL_INTERVAL);
             loop {
-                ticker.tick().await;
+                let has_enabled = self
+                    .rules
+                    .lock()
+                    .expect("watch rules")
+                    .iter()
+                    .any(|r| r.enabled);
+                if !has_enabled {
+                    self.wake.notified().await;
+                    continue;
+                }
                 self.poll(&manager).await;
+                tokio::select! {
+                    _ = self.wake.notified() => {}
+                    _ = tokio::time::sleep(POLL_INTERVAL) => {}
+                }
             }
         });
     }

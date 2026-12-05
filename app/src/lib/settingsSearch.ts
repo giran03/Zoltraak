@@ -27,6 +27,10 @@ export const SETTINGS_INDEX: SettingMatch[] = [
   { tab: "Appearance", id: "section-motion-interface-animations", label: "Notification history limit", keywords: "inbox alerts maximum", control: "Notification History Limit" },
   { tab: "Appearance", id: "section-register-columns-row-presentation", label: "Relative timestamps and speed units", keywords: "date mbps megabits telemetry" },
   { tab: "General", id: "section-setup-health", label: "Setup health", keywords: "diagnostics engine extension sign-ins tools folder access" },
+  { tab: "Updates", id: "section-application-updates", label: "Check for updates", keywords: "auto-updater version release install download" },
+  { tab: "Updates", id: "section-update-behavior", label: "Update mode", keywords: "automatic notify off background auto update behavior", control: "Update mode" },
+  { tab: "Updates", id: "section-browser-extension-updates", label: "Browser extension updates", keywords: "addon add-on chrome firefox zen version" },
+  { tab: "Updates", id: "section-changelog", label: "Changelog", keywords: "release notes what's new history version changes" },
 ];
 
 export function searchSettings(query: string): SettingMatch[] {

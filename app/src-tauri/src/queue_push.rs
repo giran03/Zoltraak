@@ -3,10 +3,12 @@
 //! a slow resync), and does nothing at all while the window is hidden.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::watch;
 use zoltraak_core::{DownloadSnapshot, DownloadState, Supervisor};
 
 /// Progress cadence while something is downloading.
@@ -15,10 +17,20 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(400);
 /// supervisor (direct SQL, another process) and doubles as the keepalive the
 /// window's heartbeat waits for before it polls on its own.
 const RESYNC_EVERY: Duration = Duration::from_secs(10);
-/// How often a hidden window is checked for having been shown again.
-const HIDDEN_CHECK: Duration = Duration::from_secs(1);
+/// Safety-net fallback while hidden in case an OS visibility event is missed.
+const HIDDEN_FALLBACK: Duration = Duration::from_secs(30);
 /// Lets a burst of changes (twenty pasted links) land as one push.
 const SETTLE: Duration = Duration::from_millis(60);
+
+static VISIBILITY_TX: OnceLock<watch::Sender<bool>> = OnceLock::new();
+
+fn visibility_channel() -> &'static watch::Sender<bool> {
+    VISIBILITY_TX.get_or_init(|| watch::channel(true).0)
+}
+
+pub fn notify_visibility(visible: bool) {
+    let _ = visibility_channel().send(visible);
+}
 
 /// What the window applies to its copy of the queue. `count` lets it notice
 /// it has drifted and fetch a full snapshot instead.
@@ -94,6 +106,7 @@ fn window_shown(handle: &AppHandle) -> bool {
 pub async fn run(handle: AppHandle, sup: Supervisor, event: &'static str) {
     let mut published = Published::default();
     let mut revisions = sup.revisions();
+    let mut visibility_rx = visibility_channel().subscribe();
     let mut seen_revision: Option<u64> = None;
     let mut last_full: Option<Instant> = None;
 
@@ -102,7 +115,7 @@ pub async fn run(handle: AppHandle, sup: Supervisor, event: &'static str) {
             // Nothing is rendered, so nothing is read. Showing the window
             // forces a full read, because the queue may have changed meanwhile.
             last_full = None;
-            tokio::time::sleep(HIDDEN_CHECK).await;
+            let _ = tokio::time::timeout(HIDDEN_FALLBACK, visibility_rx.changed()).await;
             continue;
         }
 
@@ -178,6 +191,7 @@ mod tests {
             priority: 0,
             error: None,
             created_at: "2026-11-03T00:00:00Z".into(),
+            segments: None,
         }
     }
 

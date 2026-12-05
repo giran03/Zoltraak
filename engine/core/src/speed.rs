@@ -122,33 +122,30 @@ impl RateLimit {
     /// How long to sleep before sending `bytes`, or [`Duration::ZERO`] when the
     /// bucket already has room.
     ///
-    /// Callers are expected to hold whatever lock guards this instance across
-    /// the returned sleep, not just across this call. Releasing it early lets
-    /// a second concurrent caller compute its own delay from the same
-    /// near-zero elapsed time the first caller just measured — double-
-    /// granting the same accrual window to both, which lets N concurrent
-    /// callers add up to N times the configured limit instead of sharing it.
+    /// Uses GCRA virtual scheduling (`last_refill` advances by the debt
+    /// duration), so callers do **not** need to hold the lock across the sleep.
+    /// Multiple concurrent callers computing delays at the same instant receive
+    /// staggered wake-up times whose aggregate rate converges to `limit`.
     pub fn delay_for(&mut self, bytes: u64, now: Instant) -> Duration {
         let Some(limit) = self.limit else {
             return Duration::ZERO;
         };
 
-        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
-        self.last_refill = now;
-        self.allowance = (self.allowance + elapsed * limit as f64).min(limit as f64);
+        if now > self.last_refill {
+            let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+            self.last_refill = now;
+            self.allowance = (self.allowance + elapsed * limit as f64).min(limit as f64);
+        }
 
         if self.allowance >= bytes as f64 {
             self.allowance -= bytes as f64;
-            Duration::ZERO
+            self.last_refill.saturating_duration_since(now)
         } else {
             let deficit = bytes as f64 - self.allowance;
             self.allowance = 0.0;
             let wait = Duration::from_secs_f64(deficit / limit as f64);
-            // The debt is repaid at `now + wait`, not at `now` — advancing the
-            // clock to that virtual instant is what stops the next caller
-            // from re-accruing the same window this claim already spent.
-            self.last_refill = now + wait;
-            wait
+            self.last_refill += wait;
+            self.last_refill.saturating_duration_since(now)
         }
     }
 }
@@ -311,5 +308,28 @@ mod tests {
         r.set_limit(None, now);
         assert!(r.is_unlimited());
         assert_eq!(r.delay_for(1_000_000, now), Duration::ZERO);
+    }
+
+    #[test]
+    fn concurrent_callers_without_holding_lock_still_converge_to_cap() {
+        let start = Instant::now();
+        let mut r = RateLimit::new(Some(40_000), start);
+        // Simulate 4 workers calling `delay_for` at the exact same instant `start`
+        // without waiting for each other's sleep to complete.
+        let mut max_delay = Duration::ZERO;
+        let mut total_bytes = 0u64;
+        for _ in 0..8 {
+            let delay = r.delay_for(20_000, start);
+            max_delay = max_delay.max(delay);
+            total_bytes += 20_000;
+        }
+        // 160_000 bytes at 40_000 B/s with 1s initial bucket = 3.0s total wait.
+        let effective_rate = total_bytes as f64 / max_delay.as_secs_f64();
+        // Initial burst of 40_000 B makes 160_000 B take 3.0s (~53.3 KB/s);
+        // without GCRA all 8 calls would return ~0.0s–0.5s.
+        assert!(
+            max_delay >= Duration::from_secs_f64(2.9),
+            "expected staggered delay >= 2.9s, got {max_delay:?} (rate {effective_rate})"
+        );
     }
 }

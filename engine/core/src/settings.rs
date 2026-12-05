@@ -206,6 +206,35 @@ impl DiscordSettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostRule {
+    pub domain: String,
+    pub max_connections: Option<u8>,
+    pub speed_limit_bps: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProxySettings {
+    pub enabled: bool,
+    pub url: String,
+    pub bypass_hosts: Vec<String>,
+}
+
+/// What the desktop app does about its own releases.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateMode {
+    /// No update requests unless the user asks for a check.
+    Off,
+    /// Check and tell the user; download and install only on request.
+    #[default]
+    Notify,
+    /// Download in the background and install while the app is idle.
+    Automatic,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct EngineSettings {
@@ -225,6 +254,13 @@ pub struct EngineSettings {
     pub minimize_to_tray: bool,
     /// Per-entry trash buttons also delete the downloaded file.
     pub delete_files_on_remove: bool,
+    /// Opt-in focus-triggered clipboard URL prompt (never polls in background).
+    pub watch_clipboard: bool,
+    /// Opt-in automatic extraction of completed `.zip` archives into a sibling folder.
+    pub auto_extract_zip: bool,
+    pub update_mode: UpdateMode,
+    pub host_rules: Vec<HostRule>,
+    pub proxy: ProxySettings,
     pub schedule: TimeWindow,
     pub on_complete: CompletionAction,
     pub discord: DiscordSettings,
@@ -242,6 +278,11 @@ impl Default for EngineSettings {
             close_to_tray: true,
             minimize_to_tray: false,
             delete_files_on_remove: true,
+            watch_clipboard: false,
+            auto_extract_zip: false,
+            update_mode: UpdateMode::Notify,
+            host_rules: Vec::new(),
+            proxy: ProxySettings::default(),
             schedule: TimeWindow::default(),
             on_complete: CompletionAction::None,
             discord: DiscordSettings::default(),
@@ -313,6 +354,11 @@ mod tests {
             minimize_to_tray: false,
             delete_files_on_remove: false,
             play_sound_on_complete: true,
+            watch_clipboard: false,
+            auto_extract_zip: false,
+            update_mode: UpdateMode::Automatic,
+            host_rules: Vec::new(),
+            proxy: ProxySettings::default(),
             schedule: window(60, 120),
             on_complete: CompletionAction::RunCommand {
                 command: "notify-send done".into(),
@@ -334,6 +380,7 @@ mod tests {
     fn defaults_are_unlimited_and_unscheduled() {
         let s = EngineSettings::default();
         assert!(s.delete_files_on_remove);
+        assert_eq!(s.update_mode, UpdateMode::Notify);
         assert_eq!(s.bandwidth_limit_bytes_per_sec, None);
         assert_eq!(s.default_connections, None);
         assert_eq!(s.default_directory, None);

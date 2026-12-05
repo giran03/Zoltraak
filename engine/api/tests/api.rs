@@ -1299,3 +1299,96 @@ async fn standalone_builds_expose_no_licensing_routes_and_accept_work_with_only_
     }
     h.supervisor.shutdown().await;
 }
+
+#[tokio::test]
+async fn default_directory_setting_routes_downloads_and_explicit_directory_overrides_both() {
+    let h = Harness::start().await;
+    let custom_default = h._dir.path().join("custom-default");
+    let explicit_dir = h._dir.path().join("explicit-folder");
+    let category_dir = h._dir.path().join("category-archives");
+
+    assert_eq!(
+        h.authed(h.post("/categories"))
+            .json(&json!({
+                "name": "Archives",
+                "kind": "extension",
+                "pattern": "zip",
+                "directory": category_dir,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+
+    assert_eq!(
+        h.authed(h.client.put(format!("{}/settings", h.base)))
+            .json(&json!({ "defaultDirectory": custom_default }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+
+    // Unspecified directory uses the updated defaultDirectory when no category matches.
+    assert_eq!(
+        h.authed(h.post("/download"))
+            .json(&json!({ "url": "https://example.com/manual.pdf", "paused": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+
+    // Explicit directory overrides both defaultDirectory and matching category rules.
+    assert_eq!(
+        h.authed(h.post("/download"))
+            .json(&json!({
+                "url": "https://example.com/archive.zip",
+                "directory": explicit_dir,
+                "paused": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+
+    // Clearing defaultDirectory falls back to the harness's system default directory.
+    assert_eq!(
+        h.authed(h.client.put(format!("{}/settings", h.base)))
+            .json(&json!({ "defaultDirectory": null }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(
+        h.authed(h.post("/download"))
+            .json(&json!({ "url": "https://example.com/fallback.pdf", "paused": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+
+    let listed = h
+        .authed(h.get("/downloads"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Vec<serde_json::Value>>()
+        .await
+        .unwrap();
+    assert_eq!(listed[0]["directory"], custom_default.to_string_lossy().as_ref());
+    assert_eq!(listed[1]["directory"], explicit_dir.to_string_lossy().as_ref());
+    assert_eq!(listed[2]["directory"], h.state.default_directory.to_string_lossy().as_ref());
+
+    h.supervisor.shutdown().await;
+}

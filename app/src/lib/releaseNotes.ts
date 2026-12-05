@@ -8,6 +8,11 @@ export interface ReleaseNotes {
 
 export const releaseVersion = version;
 export const currentRelease = (changelog.releases as Record<string, ReleaseNotes>)[version];
+/** Newest first, without build-tooling entries or versions left empty by that. */
+export const releaseHistory = Object.entries(changelog.releases as Record<string, { changes: { category?: string; brief: string; details: string[] }[] }>)
+  .map(([version, release]) => ({ version, changes: release.changes.filter(change => change.category !== "Tooling") }))
+  .filter(release => release.changes.length > 0)
+  .sort((a, b) => b.version.localeCompare(a.version, undefined, { numeric: true }));
 export const RELEASE_SEEN_KEY = "zoltraak_release_notes_seen";
 
 export function hasNewRelease(current: string, seen: string | null): boolean {

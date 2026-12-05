@@ -2484,7 +2484,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -3290,7 +3289,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zoltraak-api"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "axum",
  "chrono",
@@ -3307,7 +3306,7 @@ dependencies = [
 
 [[package]]
 name = "zoltraak-cli"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "axum",
  "clap",
@@ -3323,7 +3322,7 @@ dependencies = [
 
 [[package]]
 name = "zoltraak-core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "aes-gcm",
  "axum",

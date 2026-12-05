@@ -24,7 +24,8 @@ test("the first placement is a cut: transitions only arm after it", () => {
 test("every tab-like group in the app uses the sliding highlight", () => {
   const expected: Record<string, string[]> = {
     "DownloadsView.tsx": ['aria-label="Filter by state"'],
-    "SettingsShell.tsx": ['aria-label="Settings sections"', "section navigation"],
+    "SettingsShell.tsx": ['aria-label="Settings sections"'],
+    "SectionOutline.tsx": ["section navigation"],
     "PanelHeader.tsx": ['data-tauri-drag-region aria-label="Primary"'],
     "MusicView.tsx": ['aria-label="Music job state"'],
     "VideoView.tsx": ['aria-label="Video job state"'],

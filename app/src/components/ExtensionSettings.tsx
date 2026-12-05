@@ -269,7 +269,6 @@ export function ExtensionSettings({ updates, onAddToast }: { updates?: Extension
 
   const anyInstalled = browsers.some((b) => b.installed || sources?.clients.some(client => client.browserId === b.id && client.online));
   const hasFirefox = browsers.some((browser) => browser.kind === "firefox");
-  const availableUpdates = updates?.rows.filter(row => row.updateAvailable && !updates.pending.some(p => p.browserId === row.browser.id)) || [];
 
   return (
     <div className="flex flex-col gap-7">
@@ -416,7 +415,6 @@ export function ExtensionSettings({ updates, onAddToast }: { updates?: Extension
         title="Browser integration"
         aside={
           <div className="flex max-w-[65%] flex-wrap items-center justify-end gap-2">
-            {updates && <RowButton label={updates.checking ? "checking…" : "check for updates"} title="Check extension versions and connected browser profiles" onClick={() => void updates.refresh(true)} disabled={updates.checking || actionBusy} />}
             {extensionVersion && <Legend className="text-ink-faint">latest v{extensionVersion}</Legend>}
             <button
               type="button"
@@ -473,14 +471,6 @@ export function ExtensionSettings({ updates, onAddToast }: { updates?: Extension
         }
         description="Update Chromium in place. For Zen and Firefox, confirm the signed add-on installation in the browser. Success is verified from the connected extension version; writing files alone does not confirm activation."
       >
-        {updates?.checkedAt && <p className="text-[12px] text-ink-dim">Last checked {new Date(updates.checkedAt).toLocaleTimeString()}. Versions are confirmed from browser connections.</p>}
-        {updates?.error && <p role="alert" className="border border-danger/45 bg-danger/10 px-3 py-2.5 text-[12px] text-ink">Extension updates need attention: {updates.error}</p>}
-        {updates && availableUpdates.length > 0 && (
-          <div role="status" className="flex flex-wrap items-center justify-between gap-3 border border-route/45 bg-route/10 px-3 py-2.5">
-            <p className="text-[12px] text-ink">Extension updates available for {availableUpdates.map(row => row.browser.name).join(", ")}.</p>
-            <RowButton label="update extensions" title="Update installed browser extensions" onClick={() => void run("auto", "update")} disabled={actionBusy} tone="route" />
-          </div>
-        )}
         {updates?.pending.map(update => (
           <div key={update.browserId} role="status" className="flex flex-wrap items-center justify-between gap-3 border border-caution/45 bg-caution/10 px-3 py-2.5">
             <p className="min-w-0 flex-1 text-[12px] leading-relaxed text-ink">

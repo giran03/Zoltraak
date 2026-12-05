@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { Button, ErrorStrip, Field, Section, Switch, TextInput } from "./Controls";
 import { ArrowUpRight, BookOpen, Check, DownloadGlyph, RotateCcw } from "./Icons";
-import { formatBytes } from "../lib/format";
 import { Legend } from "./Panel";
 import { SaveIndicator } from "./SaveIndicator";
 import { useAutosaveSettings } from "../lib/useAutosaveSettings";
@@ -10,12 +9,9 @@ import {
   hasEngine,
   openGuide,
   onFfmpegInstallProgress,
-  onUpdateProgress,
-  onUpdateReady,
+  type EngineSettings,
   type FfmpegInstallProgress,
   type MusicTools,
-  type UpdateInfo,
-  type UpdateProgress,
 } from "../lib/engine";
 import { CompletionSoundControl } from "./CompletionSoundControl";
 import { useAppearance } from "../lib/useAppearance";
@@ -146,109 +142,6 @@ export function SettingsView({ settingsState }: { settingsState: ReturnType<type
       setInstallError(e instanceof Error ? e.message : String(e));
     } finally {
       setInstallingFfmpeg(false);
-    }
-  };
-
-  const [checkingUpdates, setCheckingUpdates] = useState(false);
-  const [updateStatus, setUpdateStatus] = useState<UpdateInfo | null>(null);
-  const [updateDownloading, setUpdateDownloading] = useState(false);
-  const [updateDownloadInfo, setUpdateDownloadInfo] = useState<UpdateProgress | null>(null);
-  const [updateReadyVer, setUpdateReadyVer] = useState<string | null>(null);
-  const [updateInstallScheduled, setUpdateInstallScheduled] = useState(false);
-  const [appVer, setAppVer] = useState<string>("0.1.0");
-  const [updateProgressDismissed, setUpdateProgressDismissed] = useState(false);
-
-  useEffect(() => {
-    void engine.getAppVersion().then(setAppVer).catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    if (!hasEngine()) return;
-
-    const applyProgress = (prog: UpdateProgress) => {
-      setUpdateDownloading(prog.phase === "downloading");
-      setUpdateDownloadInfo(prog);
-      setUpdateProgressDismissed(false);
-      if (prog.phase === "ready") {
-        setUpdateReadyVer(prog.version);
-      }
-    };
-
-    void engine.updateProgress().then((progress) => {
-      if (progress) applyProgress(progress);
-    }).catch(() => {});
-
-    const unlistenProgress = onUpdateProgress(applyProgress);
-
-    const unlistenReady = onUpdateReady((p) => {
-      setUpdateDownloading(false);
-      setUpdateReadyVer(p.version);
-      setUpdateDownloadInfo({
-        phase: "ready",
-        percent: 100,
-        downloaded: 0,
-        total: 0,
-        version: p.version,
-        message: null,
-      });
-      setUpdateProgressDismissed(false);
-    });
-
-    return () => {
-      unlistenProgress();
-      unlistenReady();
-    };
-  }, []);
-
-  const handleCheckUpdates = async () => {
-    setCheckingUpdates(true);
-    try {
-      const res = await engine.checkForUpdates();
-      setUpdateStatus(res);
-    } catch (e) {
-      setUpdateStatus({
-        available: false,
-        currentVersion: appVer,
-        latestVersion: null,
-        body: null,
-        date: null,
-        error: e instanceof Error ? e.message : String(e),
-      });
-    } finally {
-      setCheckingUpdates(false);
-    }
-  };
-
-  const handleDownloadUpdate = async () => {
-    setUpdateDownloading(true);
-    try {
-      await engine.downloadUpdate();
-    } catch (e) {
-      setUpdateDownloading(false);
-      setUpdateDownloadInfo({
-        phase: "error",
-        percent: 0,
-        downloaded: 0,
-        total: 0,
-        version: updateStatus?.latestVersion ?? "",
-        message: e instanceof Error ? e.message : String(e),
-      });
-    }
-  };
-
-  const handleInstallNextStart = async () => {
-    try {
-      await engine.installOnNextStart();
-      setUpdateInstallScheduled(true);
-    } catch (e) {
-      setUpdateDownloadInfo({
-        phase: "error",
-        percent: 0,
-        downloaded: 0,
-        total: 0,
-        version: updateReadyVer ?? "",
-        message: e instanceof Error ? e.message : String(e),
-      });
     }
   };
 
@@ -388,8 +281,22 @@ export function SettingsView({ settingsState }: { settingsState: ReturnType<type
           <div className="mt-2 pl-0 sm:pl-1 pb-2">
             <CompletionSoundControl disabled={!soundEnabled} />
           </div>
+          <ToggleRow
+            title="Watch clipboard on focus"
+            description="Check the clipboard for a downloadable link when Zoltraak regains window focus and offer a one-click toast."
+            checked={settings.watchClipboard ?? false}
+            onChange={(next) => void commit({ watchClipboard: next })}
+          />
+          <ToggleRow
+            title="Auto-extract .zip downloads"
+            description="Automatically unpack completed .zip archives into a sibling folder."
+            checked={settings.autoExtractZip ?? false}
+            onChange={(next) => void commit({ autoExtractZip: next })}
+          />
         </div>
       </Section>
+
+      <HostRulesAndProxySection settings={settings} commit={commit} />
 
       <Section
         title="Display, Motion & Hardware Acceleration"
@@ -476,159 +383,6 @@ export function SettingsView({ settingsState }: { settingsState: ReturnType<type
         </div>
       </Section>
 
-      <Section title="Application Updates">
-        <div className="flex flex-col gap-3 py-2">
-          <div className="flex items-start justify-between gap-6">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2.5">
-                <p className="text-[13px] text-ink font-medium">Zoltraak Auto-Updater</p>
-                {updateReadyVer ? (
-                  <span className="inline-flex items-center gap-1.5 border border-route/40 bg-route/15 px-2 py-0.5 text-[11px] legend text-route">
-                    <span className="size-1.5 rounded-hw-sm bg-route" />
-                    Ready to install ({updateReadyVer})
-                  </span>
-                ) : updateStatus?.available ? (
-                  <span className="inline-flex items-center gap-1.5 border border-route/40 bg-route/15 px-2 py-0.5 text-[11px] legend text-route animate-pulse">
-                    <span className="size-1.5 rounded-hw-sm bg-route" />
-                    New version available ({updateStatus.latestVersion})
-                  </span>
-                ) : updateStatus ? (
-                  <span className="inline-flex items-center gap-1.5 border border-clear/30 bg-clear/10 px-2 py-0.5 text-[11px] legend text-clear">
-                    <span className="size-1.5 rounded-hw-sm bg-clear" />
-                    Up to date ({updateStatus.currentVersion})
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1.5 border border-edge bg-recess px-2 py-0.5 text-[11px] legend text-ink-dim">
-                    Channel: Zoltraak (v{appVer})
-                  </span>
-                )}
-              </div>
-              <p className="mt-1 max-w-[65ch] text-[12px] leading-relaxed text-ink-dim">
-                Zoltraak checks for updates in the background, then asks before downloading. An update installs only after you approve it now or for the next application start.
-              </p>
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              {updateReadyVer ? (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => void handleInstallNextStart()}
-                    disabled={updateInstallScheduled}
-                    className="focus-ring flex items-center gap-2 border border-edge-strong bg-face px-3.5 py-1.5 text-[11px] legend text-ink hover:bg-recess transition-colors disabled:opacity-50"
-                  >
-                    <span>{updateInstallScheduled ? "Scheduled for Next Start" : "Install Next Start"}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void engine.installAndRestart()}
-                    className="focus-ring flex items-center gap-2 border border-route bg-route px-3.5 py-1.5 text-[11px] legend text-paper hover:bg-route-hover transition-colors"
-                  >
-                    <RotateCcw className="size-3.5" />
-                    <span>Install Now</span>
-                  </button>
-                </>
-              ) : updateStatus?.available ? (
-                <button
-                  type="button"
-                  onClick={() => void handleDownloadUpdate()}
-                  disabled={updateDownloading}
-                  className="focus-ring flex items-center gap-2 border border-route bg-route px-3.5 py-1.5 text-[11px] legend text-paper hover:bg-route-hover transition-colors disabled:opacity-50"
-                >
-                  <DownloadGlyph className="size-3.5" />
-                  <span>{updateDownloading ? "Downloading..." : "Download Update"}</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void handleCheckUpdates()}
-                  disabled={checkingUpdates || updateDownloading}
-                  className="focus-ring flex items-center gap-2 border border-edge-strong bg-face px-3.5 py-1.5 text-[11px] legend text-ink hover:bg-recess transition-colors disabled:opacity-50"
-                >
-                  <RotateCcw className={`size-3.5 ${checkingUpdates ? "animate-spin" : ""}`} />
-                  <span>{checkingUpdates ? "Checking..." : updateDownloading ? "Downloading..." : "Check for Updates"}</span>
-                </button>
-              )}
-            </div>
-          </div>
-
-          {updateDownloadInfo && !updateProgressDismissed && (() => {
-            const phase = updateDownloadInfo.phase;
-            const pct = updateDownloadInfo.percent ?? 0;
-            const isDownloading = phase === "downloading";
-            const isReady = phase === "ready";
-            const isError = phase === "error";
-
-            // Indeterminate until the engine starts reporting real progress
-            const indeterminate = isDownloading && pct === 0;
-
-            const meterColor = isError
-              ? "text-danger"
-              : isReady
-                ? "text-clear"
-                : "text-route";
-
-            const labelColor = isError
-              ? "text-danger"
-              : isReady
-                ? "text-clear"
-                : "text-ink-dim";
-
-            const borderColor = isError
-              ? "border-danger/30"
-              : isReady
-                ? "border-clear/30"
-                : "border-edge";
-
-            const sizeLabel =
-              isDownloading && updateDownloadInfo.total > 0
-                ? `${formatBytes(updateDownloadInfo.downloaded)} / ${formatBytes(updateDownloadInfo.total)}`
-                : null;
-
-            const statusLabel = isError
-              ? `Update download failed${updateDownloadInfo.message ? ` — ${updateDownloadInfo.message}` : ""}`
-              : isReady
-                ? `Ready to install (${updateDownloadInfo.version})`
-                : `Downloading update${updateDownloadInfo.version ? ` (${updateDownloadInfo.version})` : ""}…`;
-
-            return (
-              <div className={`flex flex-col gap-1.5 border ${borderColor} bg-recess/40 p-2.5 rounded-hw`}>
-                <div className={`flex items-center justify-between text-[11px] legend ${labelColor}`}>
-                  <span>{statusLabel}</span>
-                  <span className="flex items-center gap-3">
-                    {sizeLabel && (
-                      <span className="describer text-[11px] text-ink-faint">{sizeLabel}</span>
-                    )}
-                    {!indeterminate && <span>{pct}%</span>}
-                    {(isReady || isError) && (
-                      <button
-                        type="button"
-                        onClick={() => setUpdateProgressDismissed(true)}
-                        className="focus-ring text-[11px] legend text-ink-faint hover:text-ink transition-colors"
-                      >
-                        Dismiss
-                      </button>
-                    )}
-                  </span>
-                </div>
-                <progress
-                  className={`update-progress ${meterColor}`}
-                  max={100}
-                  value={indeterminate ? undefined : pct}
-                  aria-label={statusLabel}
-                />
-              </div>
-            );
-          })()}
-
-          {updateStatus?.error && (
-            <p className="text-[12px] text-ink-faint">
-              Notice: {updateStatus.error}
-            </p>
-          )}
-        </div>
-      </Section>
-
       <Section title="Handbook & Documentation">
         <div className="flex items-center justify-between gap-6 py-2">
           <div className="min-w-0">
@@ -682,5 +436,153 @@ export function SettingsView({ settingsState }: { settingsState: ReturnType<type
         </div>
       </Section>
     </div>
+  );
+}
+
+function HostRulesAndProxySection({
+  settings,
+  commit,
+}: {
+  settings: EngineSettings;
+  commit: (patch: Partial<EngineSettings>) => Promise<unknown>;
+}) {
+  const [domain, setDomain] = useState("");
+  const [maxConn, setMaxConn] = useState("4");
+  const proxy = settings.proxy ?? { enabled: false, url: "", bypassHosts: [] };
+  const [proxyUrl, setProxyUrl] = useState(proxy.url);
+  const [bypassText, setBypassText] = useState(proxy.bypassHosts.join(", "));
+  const [proxyTestMsg, setProxyTestMsg] = useState("");
+  const [testingProxy, setTestingProxy] = useState(false);
+
+  const rules = settings.hostRules ?? [];
+
+  return (
+    <>
+      <Section
+        title="Per-Host Connection Rules"
+        description="Cap concurrent connections for rate-limited domains (exact host or subdomains)."
+      >
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={domain}
+              onChange={(e) => setDomain(e.target.value)}
+              placeholder="e.g. mega.nz"
+              className="recess focus-ring min-w-[180px] flex-1 rounded-hw px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none"
+            />
+            <input
+              type="number"
+              min={1}
+              max={32}
+              value={maxConn}
+              onChange={(e) => setMaxConn(e.target.value)}
+              className="recess focus-ring w-20 rounded-hw px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none"
+            />
+            <Button
+              onClick={() => {
+                const clean = domain.trim().toLowerCase();
+                const cap = Math.min(32, Math.max(1, Number(maxConn) || 4));
+                if (!clean) return;
+                const next = [
+                  ...rules.filter((r) => r.domain.toLowerCase() !== clean),
+                  { domain: clean, maxConnections: cap, speedLimitBps: null },
+                ];
+                setDomain("");
+                void commit({ hostRules: next });
+              }}
+            >
+              Add rule
+            </Button>
+          </div>
+          {rules.length > 0 && (
+            <div className="divide-y divide-edge border border-edge bg-face/50">
+              {rules.map((r) => (
+                <div key={r.domain} className="flex items-center justify-between px-3 py-1.5 text-[12px]">
+                  <span className="font-mono text-ink">{r.domain}</span>
+                  <div className="flex items-center gap-3">
+                    <span className="text-ink-dim">max {r.maxConnections ?? "auto"} conn</span>
+                    <button
+                      type="button"
+                      onClick={() => void commit({ hostRules: rules.filter((x) => x.domain !== r.domain) })}
+                      className="focus-ring text-[11px] text-danger hover:underline"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </Section>
+
+      <Section
+        title="Network Proxy (HTTP / SOCKS5)"
+        description="Route downloads and streams through an HTTP, HTTPS, or SOCKS5 proxy (applies on restart)."
+      >
+        <div className="flex flex-col gap-3">
+          <ToggleRow
+            title="Use proxy server"
+            description="Send download and stream traffic through the configured proxy URL."
+            checked={proxy.enabled}
+            onChange={(enabled) => {
+              // Turning it on uses whatever is typed, saved or not.
+              const url = proxyUrl.trim();
+              if (enabled && !url) {
+                setProxyTestMsg("Enter a proxy URL first, then turn the proxy on.");
+                return;
+              }
+              setProxyTestMsg("");
+              void commit({ proxy: { ...proxy, enabled, url: enabled ? url : proxy.url } });
+            }}
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={proxyUrl}
+              onChange={(e) => setProxyUrl(e.target.value)}
+              placeholder="socks5://127.0.0.1:1080 or http://127.0.0.1:8080"
+              className="recess focus-ring min-w-[240px] flex-1 rounded-hw px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none"
+            />
+            <Button
+              onClick={() => {
+                const bypassHosts = bypassText
+                  .split(",")
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+                void commit({ proxy: { ...proxy, url: proxyUrl.trim(), bypassHosts } });
+              }}
+            >
+              Save proxy
+            </Button>
+            {hasEngine() && (
+              <Button
+                disabled={testingProxy || !proxyUrl.trim()}
+                onClick={() => {
+                  setTestingProxy(true);
+                  setProxyTestMsg("");
+                  void engine
+                    .testProxyConnection(proxyUrl.trim())
+                    .then(setProxyTestMsg)
+                    .catch((err) => setProxyTestMsg(err instanceof Error ? err.message : String(err)))
+                    .finally(() => setTestingProxy(false));
+                }}
+              >
+                {testingProxy ? "Testing…" : "Test"}
+              </Button>
+            )}
+          </div>
+          <input
+            type="text"
+            value={bypassText}
+            onChange={(e) => setBypassText(e.target.value)}
+            placeholder="Bypass hosts (comma-separated, e.g. localhost, 192.168.1.0/24)"
+            className="recess focus-ring rounded-hw px-2.5 py-1.5 font-mono text-[11px] text-ink-dim outline-none"
+          />
+          {proxyTestMsg && <p className="text-[11px] text-ink-dim">{proxyTestMsg}</p>}
+        </div>
+      </Section>
+    </>
   );
 }

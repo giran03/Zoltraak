@@ -194,6 +194,7 @@ async function invoke(cmd: string, args: any = {}): Promise<any> {
       return addDownload({ filename: args.filename || name, url: args.url, totalBytes: 48 * MB, connections: 16 }, { speed: 9 * MB }).id;
     }
     case "check_for_updates": return null;
+    case "update_status": return { lastChecked: Date.now(), available: null };
     case "get_cached_updates": return null;
     default:
       if (!unknown.has(cmd)) { unknown.add(cmd); console.debug("[mock] unhandled", cmd, args); }

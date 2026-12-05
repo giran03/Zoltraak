@@ -622,3 +622,44 @@ async fn an_unstarted_entry_does_not_delete_an_unrelated_existing_file() {
     assert!(queue.get(id).await.is_err());
     sup.shutdown().await;
 }
+
+#[tokio::test]
+async fn an_unusable_proxy_is_refused_on_save_but_never_blocks_other_edits() {
+    let queue = Queue::open_in_memory().await.unwrap();
+    // A bad proxy saved by an earlier build.
+    let mut stored = EngineSettings::default();
+    stored.proxy.enabled = true;
+    stored.proxy.url = "not a url".into();
+    queue.save_settings(&stored).await.unwrap();
+    let sup = supervisor(queue, 1);
+    sup.update_settings(stored.clone()).await.unwrap();
+
+    for bad in ["", "ftp://127.0.0.1:1", "socks5://"] {
+        let mut next = stored.clone();
+        next.proxy.url = bad.into();
+        assert!(sup.update_settings(next).await.is_err(), "{bad:?} must be refused");
+    }
+    for good in ["socks5://127.0.0.1:1080", "http://127.0.0.1:8080"] {
+        let mut next = stored.clone();
+        next.proxy.url = good.into();
+        sup.update_settings(next).await.unwrap();
+    }
+    sup.shutdown().await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_finished_download_is_marked_as_from_the_internet() {
+    let data = payload(48_000);
+    let server = TestServer::start(Config::new(data.clone())).await;
+    let dir = tempfile::tempdir().unwrap();
+    let sup = supervisor(Queue::open_in_memory().await.unwrap(), 1);
+    let id = sup.enqueue(NewDownload::new(server.url(), dir.path())).await.unwrap();
+    wait_for(&sup, id, "completion", |s| s.state == DownloadState::Finished).await;
+    let path = sup.queue().get(id).await.unwrap().path();
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+    let mut stream = path.into_os_string();
+    stream.push(":Zone.Identifier");
+    assert!(std::fs::read_to_string(stream).unwrap().contains("ZoneId=3"));
+    sup.shutdown().await;
+}

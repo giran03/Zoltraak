@@ -528,6 +528,76 @@ impl Queue {
         Ok(())
     }
 
+    /// Replace the URL (and optionally headers) of a stopped download and reset
+    /// its state to `waiting` so it can resume from its existing partial file.
+    pub async fn update_url(
+        &self,
+        id: DownloadId,
+        url: &str,
+        headers: Option<&crate::Headers>,
+    ) -> Result<QueueItem> {
+        let trimmed = url.trim();
+        let parsed = reqwest::Url::parse(trimmed)
+            .map_err(|_| Error::InvalidInput("URL is not valid".into()))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(Error::InvalidInput("Only http and https URLs are supported".into()));
+        }
+
+        let item = self.get(id).await?;
+        // A finished item has no resume state, so requeueing it would truncate
+        // the completed file.
+        if !matches!(item.state, DownloadState::Paused | DownloadState::Failed) {
+            return Err(Error::InvalidInput(
+                "Only a paused or failed download can have its link updated".into(),
+            ));
+        }
+
+        // Credentials belong to the site they were captured from. A new link on
+        // another site must not receive them.
+        let moved = reqwest::Url::parse(&item.url)
+            .map_or(true, |old| old.origin() != parsed.origin());
+        let kept: Option<crate::Headers> = (headers.is_none() && moved).then(|| {
+            item.headers
+                .iter()
+                .filter(|(name, _)| {
+                    !["cookie", "authorization", "proxy-authorization"]
+                        .iter()
+                        .any(|credential| name.eq_ignore_ascii_case(credential))
+                })
+                .cloned()
+                .collect()
+        });
+        let headers = headers.or(kept.as_ref());
+
+        let now = Utc::now().to_rfc3339();
+        if let Some(headers) = headers {
+            let headers_json = serde_json::to_string(headers)
+                .map_err(|e| Error::Corrupt(e.to_string()))?;
+            sqlx::query(
+                "UPDATE downloads SET url = ?, headers = ?, state = ?, error = NULL, updated_at = ? WHERE id = ?",
+            )
+            .bind(trimmed)
+            .bind(headers_json)
+            .bind(DownloadState::Waiting.as_str())
+            .bind(now)
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE downloads SET url = ?, state = ?, error = NULL, updated_at = ? WHERE id = ?",
+            )
+            .bind(trimmed)
+            .bind(DownloadState::Waiting.as_str())
+            .bind(now)
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        }
+
+        self.get(id).await
+    }
+
     pub async fn update_progress(
         &self,
         id: DownloadId,

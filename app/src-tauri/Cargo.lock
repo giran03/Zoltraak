@@ -5475,7 +5475,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -7282,7 +7281,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zoltraak-api"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "axum",
  "serde",
@@ -7296,9 +7295,10 @@ dependencies = [
 
 [[package]]
 name = "zoltraak-app"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "base64 0.22.1",
+ "fs2",
  "image",
  "minisign-verify",
  "reqwest 0.12.28",
@@ -7328,7 +7328,7 @@ dependencies = [
 
 [[package]]
 name = "zoltraak-core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",

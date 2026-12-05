@@ -11,9 +11,9 @@ export function ExtensionThemeSync() {
     media.addEventListener("change", change);
     return () => media.removeEventListener("change", change);
   }, []);
-  // Corner radius and density travel with the palette, so the guide and the
-  // extension pick them up from the same bridge and the same sync switch.
-  const geometry = { radius: settings.radius, density: settings.density };
+  // Corner radius, density, and font mode travel with the palette, so the guide,
+  // extension, and native tray menu pick them up from the same bridge.
+  const geometry = { radius: settings.radius, density: settings.density, fontMode: settings.fontMode, themeMode: settings.themeMode };
   const synced = extensionTheme(settings, systemDark);
   const payload = JSON.stringify({
     extension: synced ? { ...synced, geometry } : null,

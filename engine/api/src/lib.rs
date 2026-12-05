@@ -364,6 +364,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/downloads", get(list_downloads))
         .route("/downloads/{id}/pause", post(pause_download))
         .route("/downloads/{id}/resume", post(resume_download))
+        .route("/downloads/{id}/url", axum::routing::patch(update_download_url))
         .route("/downloads/{id}", delete(remove_download))
         .route("/download/reveal", post(reveal_download))
         .route("/download/open", post(open_download))
@@ -1235,6 +1236,14 @@ fn parse_category_id(raw: &str) -> Result<i64, StatusCode> {
     raw.parse::<i64>().map_err(|_| StatusCode::BAD_REQUEST)
 }
 
+fn resolved_default_directory(state: &ApiState) -> PathBuf {
+    state
+        .supervisor
+        .settings()
+        .default_directory
+        .unwrap_or_else(|| state.default_directory.as_ref().clone())
+}
+
 async fn create_download(
     State(state): State<ApiState>,
     request_headers: HeaderMap,
@@ -1254,7 +1263,7 @@ async fn create_download(
         // directory, which the caller cannot see and did not choose.
         Some(dir) if dir.is_absolute() => dir,
         Some(_) => return reject(StatusCode::BAD_REQUEST, "directory must be absolute"),
-        None => state.default_directory.as_ref().clone(),
+        None => resolved_default_directory(&state),
     };
 
     let mut new = NewDownload::new(body.url, directory);
@@ -1318,6 +1327,35 @@ async fn resume_download(State(state): State<ApiState>, Path(id): Path<String>) 
         Err(status) => return reject(status, "malformed download id"),
     };
     match state.supervisor.resume(id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => engine_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateUrlRequest {
+    url: String,
+    #[serde(default)]
+    headers: Option<zoltraak_core::Headers>,
+}
+
+async fn update_download_url(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    request_headers: HeaderMap,
+    Json(body): Json<UpdateUrlRequest>,
+) -> Response {
+    let id = match parse_id(&id) {
+        Ok(id) => id,
+        Err(status) => return reject(status, "malformed download id"),
+    };
+    let headers = match body.headers {
+        Some(supplied) => Some(zoltraak_core::headers::sanitize(
+            filter_inactive_extension_credentials(&state, &request_headers, supplied).await,
+        )),
+        None => None,
+    };
+    match state.supervisor.update_download_url(id, body.url, headers).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => engine_error(e),
     }
@@ -1441,7 +1479,7 @@ async fn reveal_folder(State(state): State<ApiState>, Json(body): Json<RevealFol
     let result = match body.path {
         Some(path) if path.is_absolute() => zoltraak_core::shell::reveal(&path),
         Some(_) => return reject(StatusCode::BAD_REQUEST, "path must be absolute"),
-        None => zoltraak_core::shell::reveal_dir(state.default_directory.as_ref()),
+        None => zoltraak_core::shell::reveal_dir(&resolved_default_directory(&state)),
     };
     match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -1526,7 +1564,7 @@ async fn list_directory_folders(
 
     let current_dir = match body.path {
         Some(p) if p.is_absolute() && p.exists() && p.is_dir() => p,
-        _ => state.default_directory.as_ref().clone(),
+        _ => resolved_default_directory(&state),
     };
 
     let parent = current_dir.parent().map(|p| p.to_string_lossy().into_owned());
@@ -1620,10 +1658,7 @@ async fn remove_category(State(state): State<ApiState>, Path(id): Path<String>) 
 
 async fn get_settings(State(state): State<ApiState>) -> Response {
     let settings = state.supervisor.settings();
-    let resolved_dir = settings
-        .default_directory
-        .clone()
-        .unwrap_or_else(|| state.default_directory.as_ref().clone());
+    let resolved_dir = resolved_default_directory(&state);
     let mut val = match serde_json::to_value(&settings) {
         Ok(serde_json::Value::Object(map)) => map,
         _ => serde_json::Map::new(),
@@ -1875,7 +1910,7 @@ async fn download_video(State(state): State<ApiState>, request_headers: HeaderMa
     let directory = match body.directory {
         Some(dir) if dir.is_absolute() => dir,
         Some(_) => return reject(StatusCode::BAD_REQUEST, "directory must be absolute"),
-        None => state.default_directory.as_ref().clone(),
+        None => resolved_default_directory(&state),
     };
 
     let supplied = filter_inactive_extension_credentials(&state, &request_headers, body.headers).await;
@@ -2027,7 +2062,7 @@ async fn download_music(State(state): State<ApiState>, Json(body): Json<MusicDow
     let base_directory = match body.directory {
         Some(dir) if dir.is_absolute() => dir,
         Some(_) => return reject(StatusCode::BAD_REQUEST, "directory must be absolute"),
-        None => state.default_directory.join("Music"),
+        None => resolved_default_directory(&state).join("Music"),
     };
     let mut options = body.options;
     if let Some(dir) = &options.directory {
@@ -2282,9 +2317,7 @@ async fn create_conversion_jobs(
 }
 
 fn conversion_directory(state: &ApiState) -> PathBuf {
-    zoltraak_core::conversion::default_output_directory(
-        &state.supervisor.settings().default_directory.unwrap_or_else(||state.default_directory.as_ref().clone()),
-    )
+    zoltraak_core::conversion::default_output_directory(&resolved_default_directory(state))
 }
 
 /// Describe local files without starting anything, so a client can show what

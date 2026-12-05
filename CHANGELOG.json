@@ -1798,95 +1798,450 @@
       "updatedAt": "2026-11-10",
       "releasedAt": "2026-11-10T13:24:07Z",
       "sourceCommit": "b770215dc0f219cca9b6dc50893ddf7e76d63494"
+    },
+    "1.0.2": {
+      "status": "development",
+      "previousVersion": "1.0.1",
+      "summary": "Faster downloads, a lighter native tray menu, new download tools and selectable update behavior.",
+      "changes": [
+        {
+          "id": "version-1.0.2",
+          "category": "Tooling",
+          "brief": "Update the application version to 1.0.2.",
+          "details": [
+            "App and engine version metadata now target 1.0.2.",
+            "Previous notes stay on 1.0.1; this version starts with its own metadata change."
+          ],
+          "files": [
+            "app/package.json",
+            "app/package-lock.json",
+            "app/src-tauri/tauri.conf.json",
+            "app/src-tauri/Cargo.toml",
+            "app/src-tauri/Cargo.lock",
+            "engine/Cargo.toml",
+            "engine/Cargo.lock"
+          ]
+        },
+        {
+          "id": "download-routing-fixes",
+          "category": "Fixed",
+          "brief": "Ensure explicit destination folders, selected categories, and configured default directories route downloads accurately.",
+          "details": [
+            "In-application downloads added with a chosen folder now bypass automatic category and default-folder overrides so they land in the specified destination.",
+            "The browser extension interceptor now submits the selected category's destination folder when a category is chosen from the dropdown, and refreshes category and default-folder state while drafts are open.",
+            "Local engine API endpoints for downloads, video, music, folder browsing, and folder reveal now read the active configured default folder instead of a startup snapshot, and fall back cleanly to the system Downloads folder when cleared."
+          ],
+          "files": [
+            "app/src-tauri/src/lib.rs",
+            "engine/api/src/lib.rs",
+            "engine/api/tests/api.rs",
+            "extension/intercept.js"
+          ]
+        },
+        {
+          "id": "native-win32-tray-menu",
+          "category": "Changed",
+          "brief": "Replaced the WebView tray popup with an instant native Win32 layered tray menu synced to app appearance and live throttle status.",
+          "details": [
+            "Right-clicking the system tray icon now opens a lightweight native Win32 layered window with a solid opaque card surface, anti-aliased rounded corners, crisp ClearType text, and full keyboard navigation without spawning a WebView2 process.",
+            "The menu mirrors Zoltraak's active theme palette, corner radius, density, and font mode, updates live when settings or system theme change, and displays the active 5 MB/s bandwidth cap state.",
+            "Removed the legacy WebView tray menu page and window commands."
+          ],
+          "files": [
+            "app/src-tauri/Cargo.toml",
+            "app/src-tauri/src/lib.rs",
+            "app/src-tauri/src/tray_menu.rs",
+            "app/src/lib/ExtensionThemeSync.tsx",
+            "app/src/main.tsx"
+          ]
+        },
+        {
+          "id": "settings-updates-tab",
+          "category": "Changed",
+          "brief": "Moved Application Updates into its own Updates tab in Settings.",
+          "details": [
+            "Added a dedicated Updates tab alongside General, Appearance, Timetable, Extension, and About in Settings.",
+            "Extracted the auto-updater status, check, download progress, and install controls out of General into the new Updates view and updated Settings search and outlines."
+          ],
+          "files": [
+            "app/src/components/SettingsShell.tsx",
+            "app/src/components/SettingsView.tsx",
+            "app/src/components/UpdatesView.tsx",
+            "app/src/lib/settingsOutlines.ts",
+            "app/src/lib/settingsSearch.ts"
+          ]
+        },
+        {
+          "id": "download-speed-core",
+          "category": "Changed",
+          "brief": "Boosted segmented and media stream download speeds while lowering CPU and disk overhead.",
+          "details": [
+            "Batched segmented range writes into 256 KiB buffers and preallocated sparse files on Windows to eliminate per-packet syscall and NTFS zero-fill stalls.",
+            "Upgraded the shared bandwidth rate limiter to non-serializing GCRA scheduling and lowered multi-connection thresholds for faster transfers on mid-sized files.",
+            "Switched video and music stream clients to pooled HTTP/1.1 connections, added concurrent video and audio stream fetching, and enabled unordered direct-to-offset writes for YouTube chunked streams."
+          ],
+          "files": [
+            "engine/core/Cargo.toml",
+            "engine/core/src/downloader.rs",
+            "engine/core/src/speed.rs",
+            "engine/core/src/lib.rs",
+            "engine/core/src/video/stream.rs",
+            "engine/core/src/video/manager.rs",
+            "engine/core/tests/download.rs",
+            "engine/core/tests/queue_runner.rs",
+            "engine/core/tests/throughput_bench.rs"
+          ]
+        },
+        {
+          "id": "idle-ram-and-bundle-slimming",
+          "category": "Changed",
+          "brief": "Eliminated idle background wakeups, virtualized large download lists, and reduced browser extension and binary overhead.",
+          "details": [
+            "Replaced background polling loops in the queue emitter, folder watcher, and conversion turn queue with event-driven wake signals.",
+            "Virtualized large ungrouped download lists, unmounted inactive settings views, deferred non-critical startup tasks, and added an optional setting to release WebView memory after 2 minutes in the tray.",
+            "Restricted extension UI scripts to top-level frames, added short-TTL caching in the extension service worker, trimmed unused Tokio features, and removed an unreferenced legacy extension package."
+          ],
+          "files": [
+            "app/src-tauri/src/queue_push.rs",
+            "app/src-tauri/src/webview_power.rs",
+            "app/src-tauri/resources/opendm-signed.xpi",
+            "engine/Cargo.toml",
+            "engine/Cargo.lock",
+            "app/src-tauri/Cargo.toml",
+            "app/src-tauri/Cargo.lock",
+            "engine/core/src/conversion_watch.rs",
+            "engine/core/src/remux/manager.rs",
+            "extension/manifest.json",
+            "extension/background.js"
+          ]
+        },
+        {
+          "id": "qol-power-pack-and-features",
+          "category": "Added",
+          "brief": "Added live segment bars, speed sparkline, quick bandwidth cap toggles, link refresh, checksum verification, proxy, host rules, GPU encoding, and opt-in clipboard/zip helpers.",
+          "details": [
+            "Added per-segment progress strips in expanded download details, a 60-second throughput sparkline, and quick bandwidth cap selectors in the Downloads toolbar and tray menu.",
+            "Added Update link & resume for expired URLs, pre-download disk space checks, built-in SHA-256/SHA-1 checksum verification, .txt/.csv batch import, and per-download connection/priority overrides.",
+            "Added per-host connection rules, HTTP/SOCKS5 proxy configuration with a connection test, opt-in GPU H.264 encoding (NVENC/QSV/AMF), focus-triggered clipboard link prompts, and opt-in auto-extraction for .zip downloads."
+          ],
+          "files": [
+            "engine/core/src/model.rs",
+            "engine/core/src/runner.rs",
+            "engine/core/src/queue.rs",
+            "engine/core/src/supervisor.rs",
+            "engine/core/src/file_status.rs",
+            "engine/core/src/settings.rs",
+            "engine/core/src/media_tools.rs",
+            "engine/core/src/conversion.rs",
+            "engine/cli/src/main.rs",
+            "app/src-tauri/src/tray_menu.rs",
+            "app/src/TrayMenu.tsx",
+            "app/src/App.tsx",
+            "app/src/lib/engine.ts",
+            "app/src/components/AddDownload.tsx",
+            "app/src/components/DownloadRow.tsx",
+            "app/src/components/DownloadsView.tsx",
+            "app/src/components/SettingsView.tsx",
+            "app/src/components/ConvertView.tsx"
+          ]
+        },
+        {
+          "id": "proxy-no-silent-direct",
+          "category": "Security",
+          "brief": "A proxy that cannot be applied no longer goes unnoticed.",
+          "details": [
+            "Saving an unusable proxy address is refused, including one with no host.",
+            "If a previously saved proxy cannot be applied at launch, the app says that it is connecting directly.",
+            "Turning the proxy on uses the address currently typed and asks for one if the field is empty.",
+            "The headless server and command-line downloads now use the saved proxy, and stop with an error if it is unusable."
+          ],
+          "files": [
+            "engine/core/src/downloader.rs",
+            "engine/core/src/supervisor.rs",
+            "engine/core/tests/supervisor.rs",
+            "engine/cli/src/main.rs",
+            "app/src-tauri/src/lib.rs",
+            "app/src/App.tsx",
+            "app/src/lib/engine.ts",
+            "app/src/components/SettingsView.tsx"
+          ]
+        },
+        {
+          "id": "zip-extract-safety",
+          "category": "Fixed",
+          "brief": "Automatic zip extraction no longer overwrites files or fails silently.",
+          "details": [
+            "Each archive is unpacked into a new folder, numbered if the name is already taken.",
+            "Extraction stops and removes its partial folder when it fails or would leave too little free disk space.",
+            "A notification reports the result, including any unsafe entries that were skipped."
+          ],
+          "files": [
+            "app/src-tauri/src/zip_extract.rs",
+            "app/src-tauri/src/lib.rs",
+            "app/src-tauri/Cargo.toml",
+            "app/src-tauri/Cargo.lock",
+            "app/src/App.tsx",
+            "app/src/lib/engine.ts"
+          ]
+        },
+        {
+          "id": "mark-of-the-web",
+          "category": "Security",
+          "brief": "Downloaded files are marked as coming from the internet on Windows.",
+          "details": [
+            "Finished downloads, videos, music and automatically extracted files carry the Windows internet-zone mark, so SmartScreen and Office can warn before running or editing them.",
+            "The source address is not stored in the mark. Drives without NTFS-style streams are left unmarked."
+          ],
+          "files": [
+            "engine/core/src/motw.rs",
+            "engine/core/src/lib.rs",
+            "engine/core/src/downloader.rs",
+            "engine/core/src/video/manager.rs",
+            "engine/core/src/music/manager.rs",
+            "app/src-tauri/src/zip_extract.rs",
+            "engine/core/tests/supervisor.rs"
+          ]
+        },
+        {
+          "id": "segmented-video-pause-position",
+          "category": "Fixed",
+          "brief": "Segmented video downloads save each completed part promptly, so pausing responds mid-download.",
+          "details": [
+            "Each segment is written to disk as soon as it is ready, keeping the partial file in step with the saved resume position."
+          ],
+          "files": [
+            "engine/core/src/video/stream.rs"
+          ]
+        },
+        {
+          "id": "short-range-video-integrity",
+          "category": "Fixed",
+          "brief": "A video server that returns an incomplete piece can no longer produce a damaged file marked as finished.",
+          "details": [
+            "Each requested byte range must arrive at exactly the expected length. A wrong-sized piece is fetched again, and the download fails if the server keeps sending it."
+          ],
+          "files": [
+            "engine/core/src/video/stream.rs",
+            "engine/core/tests/video_segments.rs"
+          ]
+        },
+        {
+          "id": "discord-send-dialog-stays-open",
+          "category": "Fixed",
+          "brief": "Keep the Send to Discord window open after choosing the Discord action.",
+          "details": [
+            "In development builds the window opened and dismissed itself at once, so clicking Discord appeared to do nothing.",
+            "Cancel, the close button and Escape still dismiss it.",
+            "The dialog browser check now renders in React strict mode to cover this."
+          ],
+          "files": [
+            "app/src/components/DiscordSendDialog.tsx",
+            "app/tests/discord-send-browser-smoke.mjs"
+          ]
+        },
+        {
+          "id": "discord-delivery-outline",
+          "category": "Added",
+          "brief": "Add a section outline to Discord delivery, matching the one in Settings.",
+          "details": [
+            "A numbered side outline lists the page's sections, highlights the one on screen, jumps to any of them and returns to the top.",
+            "Bot mode adds entries for the bot target, profiles and diagnostics.",
+            "Narrow windows show the outline as a horizontal strip above the content.",
+            "Settings and Discord delivery now share one outline component."
+          ],
+          "files": [
+            "app/src/components/SectionOutline.tsx",
+            "app/src/components/DiscordSettings.tsx",
+            "app/src/components/SettingsShell.tsx",
+            "app/src/lib/settingsOutlines.ts",
+            "app/tests/discordOutline.test.ts",
+            "app/tests/slideGroup.test.ts"
+          ]
+        },
+        {
+          "id": "tray-restore-stuck-window",
+          "category": "Fixed",
+          "brief": "Fix the window sometimes coming back from the tray as a tiny stub that never opens.",
+          "details": [
+            "Minimizing from outside the app, for example with Win+D, and then hiding to the tray no longer leaves the window stuck off screen with only a small taskbar preview.",
+            "Reopening from the tray or by launching the app again restores the window before showing it."
+          ],
+          "files": [
+            "app/src-tauri/src/lib.rs"
+          ]
+        },
+        {
+          "id": "extension-0-2-9",
+          "category": "Changed",
+          "brief": "The browser extension is updated to 0.2.9.",
+          "details": [
+            "The download prompt keeps the selected category's folder, and page work is lighter: the main content script runs only in the top page and session status is briefly cached."
+          ],
+          "files": [
+            "extension/manifest.json",
+            "extension/background.js",
+            "app/src-tauri/resources/zoltraak-signed.xpi",
+            "extension/intercept.js"
+          ]
+        },
+        {
+          "id": "release-readiness-fixes",
+          "category": "Fixed",
+          "brief": "Fixes for download safety, link refresh, GPU encoding, automatic updates and the browser extension.",
+          "details": [
+            "Download progress is counted only after the data is written, so a full disk can no longer leave a damaged file marked as finished.",
+            "Only paused or failed downloads can have their link refreshed, and saved sign-in details are not sent to a different site.",
+            "Hardware acceleration is used only when the encoder works on this computer; otherwise conversion uses software encoding.",
+            "Automatic updates wait for archive extraction to finish, and each version is installed automatically only once.",
+            "Pausing, resuming or removing a download in the extension popup shows the result right away."
+          ],
+          "files": [
+            "engine/core/src/downloader.rs",
+            "engine/core/src/queue.rs",
+            "engine/core/src/media_tools.rs",
+            "engine/core/src/settings.rs",
+            "engine/core/tests/queue_runner.rs",
+            "engine/api/src/lib.rs",
+            "app/src-tauri/src/updater.rs",
+            "app/src-tauri/src/updater_auto.rs",
+            "app/src-tauri/src/lib.rs",
+            "app/src/components/SettingsView.tsx",
+            "app/src/lib/engine.ts",
+            "extension/background.js"
+          ]
+        },
+        {
+          "id": "default-window-width",
+          "category": "Changed",
+          "brief": "The main window now opens 1550 pixels wide by default.",
+          "details": [
+            "The default width went from 1450 to 1550; the height and the minimum and maximum sizes are unchanged."
+          ],
+          "files": [
+            "app/src-tauri/tauri.conf.json",
+            "app/src-tauri/src/window_diagnostics.rs"
+          ]
+        },
+        {
+          "id": "update-modes-and-changelog",
+          "category": "Added",
+          "brief": "Choose how Zoltraak updates, and browse the changelog, under Settings > Updates.",
+          "details": [
+            "Update mode offers Off, Notify me (default) and Automatic. Automatic downloads in the background and installs only after 10 minutes without keyboard or mouse input while nothing is downloading, converting or uploading.",
+            "The tab shows the installed version, when updates were last checked and the notes for an available release.",
+            "Browser extension update checks and the update-all action moved here from the Extension tab, and What's new moved here from About.",
+            "A new Changelog section lists the changes in each version.",
+            "A failed background update now shows a notification."
+          ],
+          "files": [
+            "app/src-tauri/src/updater.rs",
+            "app/src-tauri/src/updater_auto.rs",
+            "app/src-tauri/src/lib.rs",
+            "app/src-tauri/Cargo.toml",
+            "engine/core/src/settings.rs",
+            "engine/core/src/lib.rs",
+            "app/src/App.tsx",
+            "app/src/lib/engine.ts",
+            "app/src/lib/releaseNotes.ts",
+            "app/src/lib/settingsOutlines.ts",
+            "app/src/lib/settingsSearch.ts",
+            "app/src/components/UpdatesView.tsx",
+            "app/src/components/UpdateBehaviorSection.tsx",
+            "app/src/components/ExtensionUpdatesSection.tsx",
+            "app/src/components/ChangelogSection.tsx",
+            "app/src/components/AboutView.tsx",
+            "app/src/components/ExtensionSettings.tsx",
+            "app/src/components/SettingsShell.tsx",
+            "app/src/components/ReleaseNotesDialog.tsx",
+            "app/showcase/mock.ts",
+            "scripts/templates/guide.html"
+          ]
+        }
+      ],
+      "updatedAt": "2026-12-05"
     }
   },
   "development": {
-    "version": "1.0.1",
-    "previousVersion": "1.0.0",
-    "baselineCommit": "d2b05287fc419f50a535d10e101fe58ffa499e56",
+    "version": "1.0.2",
+    "previousVersion": "1.0.1",
+    "baselineCommit": "864376b5f96fa555227c1c3a8e25a7f36d2e302e",
     "baselineFileHashes": {},
     "fileHashes": {
-      ".gitattributes": "be1ffc72e135f0e159d6e76a6dc9cb6183acaa35592059fdc9455fc6092a1113",
-      ".github/workflows/security.yml": "bd3d4721d8a78fd0482aee952fbdd5038856d81d75828de3c8c91203a4ef16a7",
-      ".github/workflows/showcase-pages.yml": "8a09dbef02ddff0ce4550b23724978a19682826b8d843b7a9ed8eed5b672642e",
-      ".gitignore": "163116aae5db2b44d743f0d07cd52a4a69009510742fde8703cf80712eb93a0b",
-      "app/package-lock.json": "e4c8af94812184c1498e0131c9565552c76cdab78758a48edcfbef537cafef56",
-      "app/package.json": "379dc1b35fa4a50523b4f12a17a62520736cfbc0e29e1b0d7b60eed71b48666f",
-      "app/src-tauri/Cargo.lock": "0cd868c2a993f4ba977fd1ec5ea7ad25c4bd915284252b30b7e845e5335613af",
-      "app/src-tauri/Cargo.toml": "8568455ad287ae88ccc8a2665e355a279ce051455f93de3d6056b78220866752",
-      "app/src-tauri/capabilities/default.json": "8c6722ade4c22e196a1a8c6f54ef701a3f2b6f85e4dfd4a947436d14803a6cbd",
-      "app/src-tauri/src/lib.rs": "eb4ac9a82a13f8e16a66fc13e88e4c5c576b09f1e2de009128affeca10aea952",
-      "app/src-tauri/src/tray_menu.rs": "786b50ede7d995d609b838d27eb8cb96b46c39d2000542654e49370cd50d1541",
-      "app/src-tauri/src/webview_power.rs": "42f2636f8ac8428f5bb8cce939a578746417c411c567d06fdf1ab3dff1ac3cbe",
-      "app/src/TrayMenu.tsx": "4f11718d06c4117ed1543a9c7a60aebfdfa5dffa43d7e8e154aa780cf042e591",
-      "app/src/components/AboutView.tsx": "5b3ab0f26855e5a0c3d0dc2e888a415d221735156e85ad5d61249f568a96573e",
-      "app/src/components/CleanupDialog.tsx": "1fb3d5ef8122ba27d64b9496274e1dfd4c8ed919c56dcc1790269e60e8587a68",
-      "app/src/components/ConvertView.tsx": "40497d7a36f19ae102ed6424a282c7298fcb7b0e9d228b6b1f031f48970d2daa",
-      "app/src/components/DeveloperTools.tsx": "ec7296578a20afd747be9be6f5e7e86bfed1b63fee382d48fee49af2209726e9",
-      "app/src/components/DownloadRow.tsx": "297b42be008adda4c702b7c96d268f6bdf8468e96da8c86e0f2ebd51ea5e1d68",
-      "app/src/components/DownloadsView.tsx": "f87d36a82957064c88350b960c92fe5b681e82d8b2e6e2bd5b7276d2c941a5b7",
-      "app/src/components/SettingsShell.tsx": "71dfe6237edda2a42a4df7f318f9cac7df7d7c5f49fcf729fa2fe8cb940f609f",
-      "app/src/components/Toast.tsx": "4c881acc43b20da3e6d1780b82ebeca118d958bb23d3fec49e90006af64743b5",
-      "app/src/lib/settingsOutlines.ts": "1064c57a3855b2c9e336f091880892e4a32463b46757f24351820bd97c8ea8ce",
-      "app/src/main.tsx": "d49376ee3f24a33a85bdeddf59ff5cd4de3428e2ccec87dc4eee3992d2451712",
-      "app/src/styles.css": "77027d50a37f6f17e9ff4e70df3934426ec4f9d237df1d5c3e07ffe09977e064",
-      "deny.toml": "89121e0766135ca9924ff01a3b5f7ed7ddf788ba14f746bfc7b9594d4388b9c3",
-      "engine/Cargo.lock": "b30ab57b9b9b7c78df076e6831a0950dea265b6a8f0d50e55b80a2f9de387780",
-      "engine/Cargo.toml": "cd47ed9ccd6ca3a791a70bfc8605a638489c2c5609c8a6a5289b1c8ebb0afcf2",
-      "engine/api/Cargo.toml": "5955c5cc2a6a5a3ffa29da07f205b1cdd2aee5ee6aa1d1755096bdca98612c6a",
-      "engine/cli/Cargo.toml": "6bb29505dd104f6bcae3c83691da1e8329ddbffcec486d68553f9571b8e14c06",
-      "engine/cli/src/main.rs": "1bdb52ebfdc554137602fbc9158a6577118129813c059436b62df2b470507945",
-      "engine/core/Cargo.toml": "ff22065623f0363764f3e7683676dea5ae7b99a612bc359a51f5105628e09bf3",
-      "engine/core/src/downloader.rs": "ae12418dbdd03923efe52911afc9ad5017b96ba1fd2f02a08ba382146088cad8",
-      "engine/core/src/supervisor.rs": "f65f8ce7112253734b24201e7d0eabc1e4556eb5b893eae769be8663144ea0bd",
-      "engine/core/tests/download.rs": "d957b00374f82f698b0b94d774c1d1c4053b841e1c46cc8cfbd7275c154a5a88",
-      "engine/core/tests/sqlite_version.rs": "c8360afcc7af75c0f675a232e7366d5107cf57410861c84f4b3f2ad57dd32486",
-      "engine/core/tests/support/mod.rs": "6f43a93fa897261c41a2e818a04d65e2d1c38330a5807b4cb6ee7fd7ca7691a2",
-      "engine/vendor/libsqlite3-sys/Cargo.toml": "6e56712cae3c09bc4dc1cad1eb23bfe3fbb9bcb7cfe084f00b3060d3c94440da",
-      "engine/vendor/libsqlite3-sys/LICENSE": "f59ba65550f2a5adff98ec6478d783402c8e0a3eb515025c0b3438f3d30dc39e",
-      "engine/vendor/libsqlite3-sys/README.md": "de905526400596293730c6a30535bc2f14ca507ed82e4f755df503c645b6a6ab",
-      "engine/vendor/libsqlite3-sys/VENDORED.md": "d9408fd9a0cd35cd0a0d0d95209c8edc64c9bd9d2c9b459bff9bea5fcd161c52",
-      "engine/vendor/libsqlite3-sys/bindgen-bindings/bindgen_3.14.0.rs": "40ed6c9c0788f1556f10a26efabc50dd01088ebf04e1fd326b605c44ca8f9a46",
-      "engine/vendor/libsqlite3-sys/bindgen-bindings/bindgen_3.14.0_ext.rs": "9037be69504eb407812cc9a8ba2c4645849bc520abeb7b1d8173d74751865071",
-      "engine/vendor/libsqlite3-sys/build.rs": "11bebc3787657749279375ab2e875e52259f995dce8916b4907103975e2a76ee",
-      "engine/vendor/libsqlite3-sys/sqlite3/bindgen_bundled_version.rs": "8a77e8d566d1637a551ab4e35837e016f6132aa64e9c92fd07b1039898734559",
-      "engine/vendor/libsqlite3-sys/sqlite3/bindgen_bundled_version_ext.rs": "0e3486440273a1d2ac600bf9172d19946e1690e6069d1a93cb813d7992a39d52",
-      "engine/vendor/libsqlite3-sys/sqlite3/sqlite3.c": "0c657666d819f261cc4007526ad57e1669de9949df7a8ea847aa284a2bf0ee52",
-      "engine/vendor/libsqlite3-sys/sqlite3/sqlite3.h": "d6c84557261893439b341d2e6c35187ae3ea24fbfd843ad94616f72d89242b8c",
-      "engine/vendor/libsqlite3-sys/sqlite3/sqlite3ext.h": "48963abfefb41ac329ef9d706acb5eadba952a99a748285c9ded6b5e0942721b",
-      "engine/vendor/libsqlite3-sys/sqlite3/wasm32-wasi-vfs.c": "b95842044da2b8777876b7d3fef8c9711e8c201fb4a4255dbac98729a456bb5d",
-      "engine/vendor/libsqlite3-sys/src/error.rs": "c09656237b7e51eec9cac261de83555e60c401071eeaecb7649f8e94b769c156",
-      "engine/vendor/libsqlite3-sys/src/lib.rs": "7efb61223be16f97bb65c4541e0c37b97c624b06356d18041654e30b27fb4114",
-      "engine/vendor/libsqlite3-sys/wrapper.h": "b78f576f7eeabf316e183d476b0f16344b6897680b4df47628d3ce38c0aa979a",
-      "engine/vendor/libsqlite3-sys/wrapper_ext.h": "fa7a53fea99318ee29d75e6d5fab4d7ed26e9599803268e6a24396265f2a6f3a",
-      "scripts/.gitkeep": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "scripts/bat/build.bat": "4b1ef471e190e9d277f54859a4d613c01c429a1efc705b4f9ac8caed85a9a6f0",
-      "scripts/bat/build_app.bat": "417549131f4608cf0139f6e6c62f00436e5805e5e4fdda0f3d821cf396ae0f8b",
-      "scripts/bat/package_chrome_extension.bat": "b07bb9445f91540c668f3b6fd5ed1b4b2957e8ee544fe1374ed5a03b117ce269",
-      "scripts/bat/run.bat": "ac91d74a1f4af9cb4f2b0f044da5b6c54d8eaa6f138e8a2355ef5af0488e6b2c",
-      "scripts/bat/sign_extension.bat": "68b6ff9f6d9e775bb3fa63a465cad7d53d5539f7af7c63d3c9125c14783c1de7",
-      "scripts/bat/update_extension_version.bat": "97ca263281b5bb1822b37d4630b6ad8cb84873b9a5b34a4c3f8c770297a036c8",
-      "scripts/bat/update_version.bat": "b76e009b5fe4d9d6aae062eb309ab7e86fc97705c01ca096a589df6d20ce7ed2",
-      "scripts/changelog-view.js": "9b12a3a8bde3b73b85cc5f4392f44c951ba4cbbc59559d297a074789f75aa63a",
-      "scripts/changelog.mjs": "3c4fb9dae6860c7c23ebc771f9c1cddb5be0947b08bd0011e90c18932a660031",
-      "scripts/generate_latest_json.ps1": "b22516ee939cb73557a2b044a4b3f5c703dff134e6fb9a85895acf6d5d84ad2b",
-      "scripts/generate_update_keys.ps1": "4dd2ccbd01383a1c8c3214d32039f837e5cdfa4053c78189e88280bf68896775",
-      "scripts/measure_connections.ps1": "277cf43f1424511c6537623f689f5fc705ce094c78e2ee96d6a6663f85f6a89d",
-      "scripts/media_tools.lock.json": "ef9ee36b9f1942efdcde7d29eb3bf5ba89eaa82c8bdd8ebb10cfca00191a9af0",
-      "scripts/package_chrome_extension.ps1": "63cdc7869a94431816449cd0a82d6e6d0461c3f7f4d7417bed7da8f91802c616",
-      "scripts/read_release_notes.ps1": "fe9de95dd4e41f77403d1084e6ab653100b451676d949e445819f5ada778c6e1",
-      "scripts/set_version.ps1": "6274ec1470ee6792843268142311d126daef4c75af1976fc6f9fddf29a5d836f",
-      "scripts/sign_extension.ps1": "34bb22d9e4822fe43f44b511ba13ba47bf0030e774cfb2e0c5dedab5668c1544",
-      "scripts/stage_media_tools.ps1": "15e4dfcf4c9bf5c650216dd8c0f008b8c8126df58f6b61bc3cd6a1dd739e5630",
-      "scripts/templates/guide.html": "18a71e95348433f4492925e46cb6e81547d27ced5220d8eec6a8cb35a8742b85",
-      "scripts/templates/legal.html": "fac16cb3ada04d26151924f6c1c66ff9924d9d36ecdc79c6d6a29e5ae5236071",
-      "scripts/tests/build_changelog.test.mjs": "a760c56c6e56caae94132f70c7151d2e5af7569301bba55c7b1625a0199887db",
-      "scripts/tests/changelog.test.mjs": "4470ff0529f45e753ef74cf3641c809bf620fda50b09603b1e171b1e6ee10791",
-      "scripts/tests/extension_version.test.ps1": "60324449ede7a4485d182c8b338ace565ac85b70fd822ace5f9dcec4e77a138c",
-      "scripts/tests/media_tools.test.ps1": "a7048239c93e1fee1f24f72511b2984fbd4fb595090e48e0a79f2ad93205af86",
-      "scripts/tests/release_notes.test.ps1": "8db31b500f92ae35121b115765e232b3d4093c0758fa7c02d074391e630ef718",
-      "scripts/update_extension_version.ps1": "4eb3aae737fc60fb0d5a6bb50cd2e2559632fb580e0c40ab9b066f45706d8d43",
-      "scripts/update_version.ps1": "583615ae57604eb043a764f2441ec7adbeae3525ff6693590d3467f434c7a4f3"
+      "app/package-lock.json": "2656b52f3b085faa33b0b0075c3c85a3bcb0e01506b7165981ec6cf19cad65fe",
+      "app/package.json": "04fe0d7fffa7b3ba265167d3a55bd86f72916c9c0d0e3442452462914c624416",
+      "app/showcase/mock.ts": "ec6c912fdfb8b0ec2a0fda08f2f958bb96155ffb3cabb98df20c6341577c2e73",
+      "app/src-tauri/Cargo.lock": "0abaabc02c0ea1d3977270b09ab9b0ba2dbb2c5198a1aef1e8867ba29cc7b88c",
+      "app/src-tauri/Cargo.toml": "f92b27f0cf1ebff91b06fc5cc39e043c3648b46d053c3ba6dd136ab77f23818b",
+      "app/src-tauri/resources/opendm-signed.xpi": "deleted",
+      "app/src-tauri/resources/zoltraak-signed.xpi": "96aa48d934b6eb55e7252929c2b2c97628ae797aaf8ad3c51cdf095337833329",
+      "app/src-tauri/src/lib.rs": "b0b67eaf3a5744c765e53a0a59cb8730d3c46f16e77bdc591b390d2f66dbac1e",
+      "app/src-tauri/src/queue_push.rs": "0c5da0a6942bf92d15a8d2aeae80691ad583052a11309dbca3bd984f38f07079",
+      "app/src-tauri/src/tray_menu.rs": "25000cde3a5e73077520c45de32559037f18194112059f81175287a4d26ac435",
+      "app/src-tauri/src/updater.rs": "562380646d4919bb40c9f4ca7a14507d37d19bb848654e07618d2fe8778697ed",
+      "app/src-tauri/src/webview_power.rs": "66f8c6b522608f8fe99046d8c1d45ebbbd98a9b029a359d87a3bf2409343de50",
+      "app/src-tauri/src/window_diagnostics.rs": "685b14cd117abac9d984993686097c16d2216ce9498bda46421d69ed48d3ca6f",
+      "app/src-tauri/tauri.conf.json": "645f4c492b994285c243d2b02ceec7404e33e1685c1febfed4fb1ba31354f0bf",
+      "app/src/App.tsx": "6b2bf1d5b986fb795ea4c3362b4243c2e115e57f5fa572fcedaca0fd3e49dd73",
+      "app/src/TrayMenu.tsx": "deleted",
+      "app/src/components/AboutView.tsx": "9d0166fa25b8fde3f40601b6d844c773c5a5f34e201b277a5cf73f30a4828197",
+      "app/src/components/AddDownload.tsx": "77233ad60fab3d24ce75c9cbaa95bd5bcea58f2dd6b61f7b87b097c9e2d1fcf4",
+      "app/src/components/ConvertView.tsx": "7f626677069496b2bc9d6f9a8354de6bfeee9441a03be07459c93561229d354b",
+      "app/src/components/DiscordSendDialog.tsx": "551b5f042633d332dbb51dd4c282658b7a48d0e984eeef9ef7d5c78e5671d30d",
+      "app/src/components/DiscordSettings.tsx": "adfa992c0f953e3b05d3da2b5ec058833f0e66395eb2afbc21ac0837de0b14f8",
+      "app/src/components/DownloadRow.tsx": "4ba1e5f040e30b9be7907095fcafa39a354ae2c3a2e517c68203d7de2a7a59bf",
+      "app/src/components/DownloadsView.tsx": "32862771d374f21df4f2c483c749cdcbcef1898fb92ab17e1c531b80b74650c4",
+      "app/src/components/ExtensionSettings.tsx": "3c6b92c0584783c9eed36ad64ee6d08df197c07eced04436f73d9275ee393e2f",
+      "app/src/components/ReleaseNotesDialog.tsx": "44f0476ca27832b645c8e1c52caf451e0b8150a87a8f6e92d62b3e7bec6488f2",
+      "app/src/components/SettingsShell.tsx": "acc8cb3f0b49fd011c4c3dc7a7d7bffc1351d6207237118e4934d239220f9dd9",
+      "app/src/components/SettingsView.tsx": "ba624d29688c3d38483d728c96a2a476b50ea251041e8564a9b3703669a2186d",
+      "app/src/lib/ExtensionThemeSync.tsx": "ff530b3bdfac8661ecbf587aaaeb5f8f9879c643035dc73745c38dcb4a1aba1d",
+      "app/src/lib/engine.ts": "c42a425ee555716f05c301baaa6978109e9bec0a0fb3d2868c9215ef52d63a0b",
+      "app/src/lib/releaseNotes.ts": "402472007e1d63c26a9bb4c825ccd26b6ec75ce545b8cf086baa829e0477569f",
+      "app/src/lib/settingsOutlines.ts": "f632ad36810252f078ee0804afc26f59b20f5e3b631bd56d7c2956fec64dc83c",
+      "app/src/lib/settingsSearch.ts": "34958fc1d04ddd2711014b668a44653a78f96b1546dbd104f54a69a0e034763a",
+      "app/src/main.tsx": "b3163fc7b379af06fd1dc1d1f1b0db91cd34e13c2e364c82f89dc0d0519ac8c1",
+      "app/tests/discord-send-browser-smoke.mjs": "f3999a196f8280eb3a271b9086c06eb211b6e1f53d8222f57971cbc18829e6ec",
+      "app/tests/slideGroup.test.ts": "d93edae1a18c03974196c79ea7f3b90ac74457447fcb1edf021cf7cadfb8a015",
+      "engine/Cargo.lock": "59e7430fb600735b14acc430ca7886976ce176ea554fae27a5a7271747c5843f",
+      "engine/Cargo.toml": "9cc0f3abb99c0de96c8416d34fed449e7931aa405c2410383c78b534ef0a1f87",
+      "engine/api/src/lib.rs": "20f429f88b170f215d0d71d8cfbc8d1adcc8c2fe6dadfa5480be1914fa12199c",
+      "engine/api/tests/api.rs": "fb9c89f7222db4ac6c6f6df71a284fd92e14a547b387556e17937f1ba46114af",
+      "engine/cli/src/main.rs": "6d1cb228384f8c14aa66835e80a155ea4ae69dae627220381fa6aceda129f881",
+      "engine/core/Cargo.toml": "6797584d70d378d4e7731b7e7032892a75f1286e9839e7d8b940fbf65c544433",
+      "engine/core/src/conversion.rs": "cb3551953e0367aa1985ceba3bd225be57cb3397d20a3914725ce79f89d38d25",
+      "engine/core/src/conversion_watch.rs": "40f7132b878897fcb0ee7ba3af67bb787a69bc6add1cb644da30d913b91b34b7",
+      "engine/core/src/downloader.rs": "e38a3b5d6fda53bf58eca1b2cec7bebd9f6acfb7d98bee61da874afc6b15f14d",
+      "engine/core/src/file_status.rs": "66d70fb36f0bf9238073c6fff83734875d10a1c9038adf0a6d99bc373a0fc3e4",
+      "engine/core/src/lib.rs": "80b97e0ffc8976a39fa04b56bf42472f3d491e1408f9357f6929a4bb689e61d8",
+      "engine/core/src/media_tools.rs": "8b7c2d880d2c87402838e676a78210cdaf87feaa460c762b7db5d041ffbd7915",
+      "engine/core/src/model.rs": "db0b49545e1462cd94430cdf82a0d7f303cca406bbb60fd4d6bf56d1f5fe70f9",
+      "engine/core/src/music/manager.rs": "006291eb5a1414ad0a9043f8c25c641f05c312cedf2715164f5790dd372206ab",
+      "engine/core/src/queue.rs": "4e226c36cf1fd2181358d45dafae0daa318cf102771addf90c537f606eb9c4e8",
+      "engine/core/src/remux/manager.rs": "f2524d37b0d7cfc133d7af17a680857765f706a5f3a0059339ed0f901e0f0729",
+      "engine/core/src/runner.rs": "6bafef234ebaeb9ab79956126a1974d79e58eeb1f93b658a5ea18f8a50a8dd12",
+      "engine/core/src/settings.rs": "d47859fff68418c795f3734501a0519b23939dbc9053985f359760ae6cb21a62",
+      "engine/core/src/speed.rs": "4abd4206edcad6394410a60f008c1c9f2205ece661401957649af55d49ff8b45",
+      "engine/core/src/supervisor.rs": "a1b7926bf83e677acfb90f2c1344d7ed1b569788f51cd68c7b09e0a623a9644e",
+      "engine/core/src/video/manager.rs": "6286e41256e576384ce55129548109ab5a86ed562c784d8bb4c94969da411542",
+      "engine/core/src/video/stream.rs": "e5bb45a0836881e7106db22f8e2dda3af14514e2199c22be422e8a7a03773583",
+      "engine/core/tests/download.rs": "f7ef3962ccb60ca7d465684df58be984beebb2317fe3d7cc8e92405f2fc94825",
+      "engine/core/tests/queue_runner.rs": "71c08bc54657da79b8f9fb06f61adf5dbc362b7fd30a597c99981f75b4f21859",
+      "engine/core/tests/supervisor.rs": "acdcf483fbac9da991d140a6f99c962f823f92615913c7bdf1e65a51e7713cdd",
+      "engine/core/tests/video_segments.rs": "a6cbd1d2bb676337fd8eb245d333e79c3a0cbcfd2cffb4305e39784dee522219",
+      "extension/background.js": "c40dcae3ae7fa805964361daf632740ad879b01538221c0d189d8d0068e3d784",
+      "extension/intercept.js": "7dec24a22f0fd8075eb6bbd3367c2b075dbb50843fe919f22fcb6407965681bf",
+      "extension/manifest.json": "091e7f5e5e558212c74d3a21ce78dd852f66297df6f4d88117da6f1e489c8b4d",
+      "scripts/templates/guide.html": "24afaec0360f253437d549b93287fde4c0950a339534274902e6ecc2973c224c",
+      "app/src-tauri/src/updater_auto.rs": "50604c3d983afd99af2016e267a5cb8bb67782f884f50a68c1288e7475f34d60",
+      "app/src-tauri/src/zip_extract.rs": "83a366a42635507509dacff54d46270d2095aa3a8bb01ddf29785402d1d5e1b1",
+      "app/src/components/ChangelogSection.tsx": "c466d9fa02d744f9ffa8098e575d0b390b2b2044220b6ffe8f8554f9c935079b",
+      "app/src/components/ExtensionUpdatesSection.tsx": "f605706bfbfdfc227b182f3523426c28eb8fd6e9fda0bc86f73872594be2bc89",
+      "app/src/components/SectionOutline.tsx": "07b9057238eaa499815ffd5ce135d222b950e2af0c500c365b15f8566e2e3a2f",
+      "app/src/components/UpdateBehaviorSection.tsx": "60f39d945c460d0b76a87cff67a4eeaf8f316a56fb797d8bba86c6ac727a4bd3",
+      "app/src/components/UpdatesView.tsx": "39192ec083e09b8523780d0b84f50bd3a25f02a0f9ea9b5f1100e9a11de2733b",
+      "app/tests/discordOutline.test.ts": "2fe7ea220a9a52caff78dbb63230eda94586557ed0b9d2dad1f64a23a8306d65",
+      "engine/core/src/motw.rs": "3f4600e7e3cacef0e50ff2e45c898cbdcc6d6b9b5b0af0e64b495dc8163ec0d3",
+      "engine/core/tests/throughput_bench.rs": "b719a7cce5828503c2e5d26451de9726055990dafac568285d4c59fbe9721310"
     }
   },
   "historyStartVersion": "1.0.0"
