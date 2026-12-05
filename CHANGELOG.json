@@ -1800,7 +1800,7 @@
       "sourceCommit": "b770215dc0f219cca9b6dc50893ddf7e76d63494"
     },
     "1.0.2": {
-      "status": "development",
+      "status": "published",
       "previousVersion": "1.0.1",
       "summary": "Faster downloads, a lighter native tray menu, new download tools and selectable update behavior.",
       "changes": [
@@ -2158,7 +2158,9 @@
           ]
         }
       ],
-      "updatedAt": "2026-12-05"
+      "updatedAt": "2026-12-05",
+      "releasedAt": "2026-12-05T09:28:43Z",
+      "sourceCommit": "c7167a985d1dff8bb25a1cce3f8fea3385ce5f10"
     }
   },
   "development": {
